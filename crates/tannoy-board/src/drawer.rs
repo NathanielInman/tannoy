@@ -23,6 +23,8 @@ pub enum Msg {
     /// Another app's drawer opened: close this one.
     OtherDrawerOpened,
     Event(Event),
+    /// The daemon went away (a crash, a restart).
+    Disconnected,
     /// A watched stylesheet or the config changed.
     Restyle,
     /// The default output device, read off the main thread.
@@ -69,9 +71,16 @@ fn label(text: &str, classes: &[&str]) -> gtk::Label {
 
 fn glyph_button(text: &str, tip: &str) -> gtk::Button {
     let b = gtk::Button::with_label(text);
-    b.set_tooltip_text(Some(tip));
     b.set_focus_on_click(false);
+    describe(&b, tip);
     b
+}
+
+/// The tooltip, and the name a screen reader reads instead of the glyph.
+fn describe(w: &impl IsA<gtk::Widget>, tip: &str) {
+    w.set_tooltip_text(Some(tip));
+    w.upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Label(tip)]);
 }
 
 /// Sends a request the drawer does not need an answer to.
@@ -206,6 +215,10 @@ pub struct Drawer {
     out_btn: gtk::Button,
     /// Why the hidden card shows: do not disturb or a screen share.
     hidden_why: gtk::Label,
+    /// Moves the position between the daemon's readings, while open.
+    ticking: RefCell<Option<glib::SourceId>>,
+    /// The daemon was away: tell the next one the drawer is open.
+    reconnecting: Cell<bool>,
 }
 
 impl Drawer {
@@ -253,6 +266,7 @@ impl Drawer {
         let art_slot = gtk::Stack::new();
         art_slot.add_named(&art, Some("art"));
         art_slot.add_named(&none, Some("none"));
+        art_slot.set_visible_child_name("none");
         art_slot.set_valign(gtk::Align::Start);
         art_slot.set_hhomogeneous(true);
         art_slot.set_vhomogeneous(true);
@@ -282,6 +296,7 @@ impl Drawer {
         scale.set_draw_value(false);
         scale.add_css_class("scrub");
         scale.set_hexpand(true);
+        scale.update_property(&[gtk::accessible::Property::Label("Position")]);
         let pos = label("0:00", &["time"]);
         let len = label("", &["time"]);
         len.set_hexpand(true);
@@ -457,6 +472,8 @@ impl Drawer {
             out_name,
             out_btn,
             hidden_why,
+            ticking: RefCell::new(None),
+            reconnecting: Cell::new(false),
         });
         d.connect();
         d
@@ -541,26 +558,42 @@ impl Drawer {
         }
         {
             let keys = gtk::EventControllerKey::new();
+            // Before the focused widget: the scrub bar would take the arrows
+            // and a button would take Space. Tab and Enter still reach them.
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
             let w = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, key, _, _| {
-                let Some(d) = w.upgrade() else {
-                    return glib::Propagation::Proceed;
-                };
-                d.key(key)
+            keys.connect_key_pressed(move |_, key, _, mods| {
+                let chord = gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK;
+                match w.upgrade() {
+                    Some(d) if !mods.intersects(chord) => d.key(key),
+                    _ => glib::Propagation::Proceed,
+                }
             });
             self.window.add_controller(keys);
         }
-        // The position moves between the daemon's readings.
+    }
+
+    /// Moves the position between the daemon's readings while the drawer is
+    /// open. Closed, nothing wakes up.
+    fn start_ticking(self: &Rc<Self>) {
+        if self.ticking.borrow().is_some() {
+            return;
+        }
         let w = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(250), move || {
+        let id = glib::timeout_add_local(Duration::from_millis(250), move || {
             let Some(d) = w.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             if d.visible.get() {
                 d.tick();
+                return glib::ControlFlow::Continue;
             }
-            glib::ControlFlow::Continue
+            d.ticking.borrow_mut().take();
+            glib::ControlFlow::Break
         });
+        *self.ticking.borrow_mut() = Some(id);
     }
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
@@ -568,6 +601,17 @@ impl Drawer {
             Msg::OtherDrawerOpened => self.hide(),
             Msg::Event(Event::Snapshot { snapshot }) => {
                 *self.snap.borrow_mut() = Some(*snapshot);
+                if self.visible.get() {
+                    if self.reconnecting.get() {
+                        send_quiet(Request::BoardVisible { visible: true });
+                    }
+                    self.render();
+                }
+                self.reconnecting.set(false);
+            }
+            Msg::Disconnected => {
+                self.reconnecting.set(true);
+                self.snap.borrow_mut().take();
                 if self.visible.get() {
                     self.render();
                 }
@@ -583,10 +627,19 @@ impl Drawer {
             Msg::Event(Event::Hide) => self.hide(),
             // The daemon is restarting or was upgraded; it starts the new
             // drawer the next time one is asked for.
-            Msg::Event(Event::Quit) => std::process::exit(0),
+            Msg::Event(Event::Quit) => {
+                // Its mouse binds are Hyprland's, not this process's: they
+                // would outlive it.
+                self.outside.shutdown();
+                std::process::exit(0)
+            }
             Msg::Restyle => {
                 crate::linux::apply_styles();
-                let (cfg, _) = Config::load();
+                let cfg = match Config::load() {
+                    (cfg, None) => cfg,
+                    // The notice says so; the last good one stays.
+                    _ => self.cfg.borrow().clone(),
+                };
                 self.stage
                     .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
                 let (b, f) = skip_glyphs(cfg.drawer.skip);
@@ -641,7 +694,7 @@ impl Drawer {
             (None, Some(e)) => {
                 self.notice.remove_css_class("error");
                 self.notice
-                    .set_label(&format!("Config problem, using defaults: {e}"));
+                    .set_label(&format!("Config problem, not applied: {e}"));
             }
             (None, None) => {}
         }
@@ -676,6 +729,7 @@ impl Drawer {
         if !was_visible {
             bar_anchor::drawers::opened("tannoy");
             self.spring.play_in(0);
+            self.start_ticking();
             send_quiet(Request::BoardVisible { visible: true });
             self.refresh_sink();
         }
@@ -698,7 +752,7 @@ impl Drawer {
     }
 
     fn refresh_sink(&self) {
-        if self.cfg.borrow().output_command().is_none() && !self.out_card.is_visible() {
+        if self.cfg.borrow().runnable_output_command().is_none() && !self.out_card.is_visible() {
             return;
         }
         let tx = self.tx.clone();
@@ -710,7 +764,7 @@ impl Drawer {
     /// Runs the output command with the drawer closed (it usually opens a
     /// picker that needs the keyboard), then reads the device again.
     fn change_output(self: &Rc<Self>) {
-        let Some(cmd) = self.cfg.borrow().output_command() else {
+        let Some(cmd) = self.cfg.borrow().runnable_output_command() else {
             return;
         };
         self.hide();
@@ -726,7 +780,7 @@ impl Drawer {
     }
 
     fn render_sink(&self, sink: Option<Sink>) {
-        let has_cmd = self.cfg.borrow().output_command().is_some();
+        let has_cmd = self.cfg.borrow().runnable_output_command().is_some();
         self.out_btn.set_visible(has_cmd);
         match sink {
             Some(s) => {
@@ -796,7 +850,7 @@ impl Drawer {
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else {
             self.sub.set_label("waiting for the daemon");
-            self.now.set_visible_child_name("empty");
+            self.show_page("empty");
             self.controls.set_visible(false);
             return;
         };
@@ -837,7 +891,7 @@ impl Drawer {
 
         match active {
             None => {
-                self.now.set_visible_child_name("empty");
+                self.show_page("empty");
                 self.controls.set_visible(false);
             }
             Some(p) => {
@@ -845,10 +899,10 @@ impl Drawer {
                 if s.hidden {
                     self.hidden_why
                         .set_label(&s.hidden_reason(&cfg).to_uppercase());
-                    self.now.set_visible_child_name("hidden");
+                    self.show_page("hidden");
                 } else {
-                    self.now.set_visible_child_name("track");
                     self.render_track(p, s);
+                    self.show_page("track");
                 }
                 self.render_controls(p, &cfg);
             }
@@ -857,6 +911,28 @@ impl Drawer {
         drop(cfg);
         drop(snap);
         self.tick();
+    }
+
+    /// Shows one page of the now stack. Leaving the track for another page is
+    /// instant and empties it: a title must not fade out into a share.
+    fn show_page(&self, page: &str) {
+        if page != "track" {
+            for l in [&self.kind, &self.title, &self.artist, &self.album] {
+                l.set_label("");
+            }
+            self.art.set_path(None);
+            self.art_path.borrow_mut().take();
+            self.art_slot.set_visible_child_name("none");
+            self.art_slot.set_tooltip_text(None);
+        }
+        self.now.set_visible_child_full(
+            page,
+            if page == "track" {
+                gtk::StackTransitionType::Crossfade
+            } else {
+                gtk::StackTransitionType::None
+            },
+        );
     }
 
     fn render_track(&self, p: &Player, s: &Snapshot) {
@@ -893,11 +969,13 @@ impl Drawer {
     }
 
     fn render_controls(&self, p: &Player, cfg: &Config) {
-        self.play.set_label(if p.status == Status::Playing {
-            PAUSE
+        let (glyph, tip) = if p.status == Status::Playing {
+            (PAUSE, "Pause")
         } else {
-            PLAY
-        });
+            (PLAY, "Play")
+        };
+        self.play.set_label(glyph);
+        describe(&self.play, tip);
         self.play.set_sensitive(p.can_control);
         self.prev.set_sensitive(p.can_go_previous);
         self.next.set_sensitive(p.can_go_next);
@@ -912,11 +990,12 @@ impl Drawer {
         }
         self.shuffle.set_visible(p.shuffle.is_some());
         let on = p.shuffle == Some(true);
-        self.shuffle.set_tooltip_text(Some(if on {
+        let tip = if on {
             "Shuffle is on"
         } else {
             "Shuffle is off"
-        }));
+        };
+        describe(&self.shuffle, tip);
         set_on(&self.shuffle, on);
         self.repeat.set_visible(p.loop_status.is_some());
         let (glyph, tip, on) = match p.loop_status.as_deref() {
@@ -925,7 +1004,7 @@ impl Drawer {
             _ => (REPEAT, "Not repeating", false),
         };
         self.repeat.set_label(glyph);
-        self.repeat.set_tooltip_text(Some(tip));
+        describe(&self.repeat, tip);
         set_on(&self.repeat, on);
     }
 
@@ -963,7 +1042,7 @@ impl Drawer {
             let b = gtk::Button::new();
             b.set_child(Some(&row));
             b.set_focus_on_click(false);
-            b.set_tooltip_text(Some(tip));
+            describe(&b, tip);
             if on {
                 b.add_css_class("on");
             }
@@ -977,7 +1056,7 @@ impl Drawer {
                 Some(p.status.as_str()),
                 on,
                 Request::Pick {
-                    player: Some(p.key.clone()),
+                    player: Some(tannoy_core::pick::pick_name(p, &s.players)),
                 },
                 &format!("Send the media keys to {}", p.name),
             );

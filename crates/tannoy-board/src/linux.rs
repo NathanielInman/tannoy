@@ -47,7 +47,18 @@ pub fn apply_styles() {
     }
 }
 
-fn watch(path: std::path::PathBuf, on_change: impl Fn() + 'static) {
+/// Watches a file, and what it points at when it is a link (a dot-files
+/// checkout).
+fn watch(path: std::path::PathBuf, on_change: impl Fn() + Clone + 'static) {
+    if let Ok(target) = std::fs::canonicalize(&path)
+        && target != path
+    {
+        watch_one(target, on_change.clone());
+    }
+    watch_one(path, on_change);
+}
+
+fn watch_one(path: std::path::PathBuf, on_change: impl Fn() + 'static) {
     let file = gio::File::for_path(&path);
     if let Ok(m) = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
         m.connect_changed(move |_, _, _, ev| {
@@ -78,6 +89,10 @@ fn connection(tx: async_channel::Sender<Msg>) {
                     Err(_) => break,
                 }
             }
+            // Nothing says what may be shown until the next snapshot.
+            if tx.send_blocking(Msg::Disconnected).is_err() {
+                return;
+            }
         }
         std::thread::sleep(Duration::from_millis(800));
     }
@@ -85,7 +100,7 @@ fn connection(tx: async_channel::Sender<Msg>) {
 
 pub fn main() -> glib::ExitCode {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("tannoy-board {}", env!("CARGO_PKG_VERSION"));
+        println!("tannoy-board {}", tannoy_core::version());
         return glib::ExitCode::SUCCESS;
     }
     let app = gtk::Application::builder()
