@@ -14,6 +14,7 @@ use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use tannoy_core::model::Player;
 use tannoy_core::mpris::{self, PATH, PLAYER_IFACE, ROOT_IFACE};
+use tannoy_core::state::Next;
 use zbus::message::Type as MsgType;
 use zbus::{Connection, MatchRule, OwnedVariant};
 
@@ -47,7 +48,11 @@ impl Source for Mpris {
 
     fn scan(&self, d: &Shared) -> Vec<std::thread::JoinHandle<()>> {
         let names = dbus::list_players(&self.conn).unwrap_or_default();
-        let known: Vec<String> = d.lock().m.players.keys().cloned().collect();
+        let known: Vec<String> = {
+            let m = &d.lock().m;
+            let loaded = m.players.keys().filter(|b| m.is_loaded(b));
+            loaded.cloned().collect()
+        };
         names
             .into_iter()
             .filter(|n| !known.contains(n))
@@ -72,7 +77,8 @@ impl Source for Mpris {
                 if valid_track_id(&p.track.id) {
                     dbus::set_position(conn, bus, &p.track.id, target)
                 } else {
-                    dbus::seek(conn, bus, target - current as i64)
+                    let current = i64::try_from(current).unwrap_or(i64::MAX);
+                    dbus::seek(conn, bus, target.saturating_sub(current))
                 }
             }
         }
@@ -84,34 +90,82 @@ fn valid_track_id(id: &str) -> bool {
     id.starts_with('/') && id != "/org/mpris/MediaPlayer2/TrackList/NoTrack"
 }
 
+/// How often a read is repeated at once because the player changed while it
+/// answered; the last one is applied whatever happened meanwhile.
+const REREADS: u32 = 5;
+/// When a player that did not answer is tried again. After that, when it next
+/// says something.
+const RETRIES: [u64; 4] = [2, 5, 15, 60];
+
 /// Starts tracking a player: maps its unique name, then reads both MPRIS
-/// interfaces on this helper thread.
+/// interfaces, all on a helper thread. One read of a player runs at a time;
+/// asking again meanwhile makes it read once more.
 fn load(d: Shared, conn: Connection, bus: String) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        // Skip the bus calls for a player the config ignores.
-        if d.lock().m.cfg.ignored(mpris::suffix(&bus)) {
-            return;
+        if read(&d, &conn, &bus) == Next::Failed && d.lock().m.plan_retries(&bus) {
+            // Not on this thread: the first scan waits for it.
+            std::thread::spawn(move || {
+                let answered = RETRIES.into_iter().any(|secs| {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    d.lock().m.is_loaded(&bus) || read(&d, &conn, &bus) != Next::Failed
+                });
+                d.lock().m.retries_done(&bus);
+                if !answered {
+                    eprintln!("tannoy: {bus} does not answer");
+                }
+            });
         }
-        let Some(owner) = dbus::name_owner(&conn, &bus) else {
-            return;
-        };
-        if !d.lock().m.track(&bus, &owner) {
-            return;
-        }
-        let player = dbus::get_all(&conn, &bus, PLAYER_IFACE);
-        let root = dbus::get_all(&conn, &bus, ROOT_IFACE);
-        if let Err(e) = &player {
-            eprintln!("tannoy: reading {bus}: {e:#}");
-        }
-        let mut st = d.lock();
-        st.m.loaded(
-            &bus,
-            player.as_ref().ok(),
-            root.as_ref().ok(),
-            tannoy_core::now(),
-        );
-        daemon::refresh(&d, &mut st);
     })
+}
+
+/// Reads a player until the answer is current, or it does not answer.
+fn read(d: &Shared, conn: &Connection, bus: &str) -> Next {
+    for attempt in 0..=REREADS {
+        if attempt > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(50 << attempt));
+        }
+        match read_once(d, conn, bus, attempt == REREADS) {
+            Next::Again => {}
+            other => return other,
+        }
+    }
+    Next::Done
+}
+
+fn read_once(d: &Shared, conn: &Connection, bus: &str, force: bool) -> Next {
+    let Some(began) = d.lock().m.begin_load(bus) else {
+        return Next::Done;
+    };
+    // A player that goes away while this asks must not come back with the
+    // answer; `began` is how the model tells.
+    let Some(owner) = dbus::name_owner(conn, bus) else {
+        return d.lock().m.cancel_load(bus);
+    };
+    {
+        let m = &mut d.lock().m;
+        if !m.track(bus, &owner, began) {
+            return m.cancel_load(bus);
+        }
+    }
+    // The player's own state last, so that nothing else is waited for
+    // between its answer and using it.
+    let root = dbus::get_all(conn, bus, ROOT_IFACE);
+    let asked = d.lock().m.generation(bus);
+    let player = dbus::get_all(conn, bus, PLAYER_IFACE);
+    if let Err(e) = &player {
+        eprintln!("tannoy: reading {bus}: {e:#}");
+    }
+    let mut st = d.lock();
+    let next = st.m.loaded(
+        bus,
+        player.as_ref().ok(),
+        root.as_ref().ok(),
+        asked,
+        force,
+        tannoy_core::now(),
+    );
+    daemon::refresh(d, &mut st);
+    next
 }
 
 fn rule(iface: &str, member: &str, path: &str) -> Result<MatchRule<'static>> {
@@ -167,13 +221,19 @@ fn watch_properties(d: Shared, conn: Connection) -> Result<()> {
         };
         let props = dbus::props(&changed);
         let mut st = d.lock();
-        let Some(bus) = st.m.properties(&sender, &iface, &props, tannoy_core::now()) else {
+        let buses = st.m.properties(&sender, &iface, &props, tannoy_core::now());
+        if buses.is_empty() {
             continue;
-        };
+        }
         daemon::refresh(&d, &mut st);
+        // A player may announce a change without the new value, or be one
+        // that did not answer before; read it.
+        let reread: Vec<String> = buses
+            .into_iter()
+            .filter(|b| (iface == PLAYER_IFACE && !invalidated.is_empty()) || !st.m.is_loaded(b))
+            .collect();
         drop(st);
-        // A player may announce a change without the new value; read it.
-        if iface == PLAYER_IFACE && !invalidated.is_empty() {
+        for bus in reread {
             load(d.clone(), conn.clone(), bus);
         }
     }

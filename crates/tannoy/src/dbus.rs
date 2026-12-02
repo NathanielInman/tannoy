@@ -220,58 +220,90 @@ pub fn name_owner(conn: &Connection, name: &str) -> Option<String> {
         .ok()
 }
 
+/// A notification daemon (or the bus) that should have answered did not, so
+/// what it would have said is unknown.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoAnswer;
+
+/// What a call says when "no" is an answer too: an error reply (no such name,
+/// interface or property) is `None`, silence is [`NoAnswer`].
+fn answer(r: zbus::Result<Message>) -> Result<Option<Message>, NoAnswer> {
+    match r {
+        Ok(m) => Ok(Some(m)),
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() != "org.freedesktop.DBus.Error.Timeout" =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(NoAnswer),
+    }
+}
+
 /// Someone owns the name. Asked before calling a notification daemon,
 /// because a call to a name nobody owns can make the bus start the service,
 /// and Tannoy never starts other programs.
-fn has_owner(conn: &Connection, name: &str) -> bool {
-    dbus_call(conn, "NameHasOwner", &(name,))
-        .ok()
-        .and_then(|m| m.body().deserialize::<bool>().ok())
-        .unwrap_or(false)
+fn has_owner(conn: &Connection, name: &str) -> Result<bool, NoAnswer> {
+    let m = answer(call(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        &(name,),
+    ))?;
+    Ok(m.and_then(|m| m.body().deserialize::<bool>().ok())
+        .unwrap_or(false))
 }
 
 /// swaync's do not disturb; `None` when swaync is not running.
-pub fn swaync_dnd(conn: &Connection) -> Option<bool> {
-    if !has_owner(conn, SWAYNC) {
-        return None;
+fn swaync_dnd(conn: &Connection) -> Result<Option<bool>, NoAnswer> {
+    if !has_owner(conn, SWAYNC)? {
+        return Ok(None);
     }
-    call(conn, SWAYNC, SWAYNC_PATH, SWAYNC, "GetDnd", &())
-        .ok()?
-        .body()
-        .deserialize()
-        .ok()
+    let m = answer(call(conn, SWAYNC, SWAYNC_PATH, SWAYNC, "GetDnd", &()))?;
+    Ok(m.and_then(|m| m.body().deserialize().ok()))
 }
 
-fn get_prop(conn: &Connection, bus: &str, path: &str, iface: &str, name: &str) -> Option<MValue> {
-    let reply = call(conn, bus, path, PROPERTIES, "Get", &(iface, name)).ok()?;
-    let v: OwnedVariant = reply.body().deserialize().ok()?;
-    Some(mvalue(&v))
+fn get_prop(
+    conn: &Connection,
+    bus: &str,
+    path: &str,
+    iface: &str,
+    name: &str,
+) -> Result<Option<MValue>, NoAnswer> {
+    let m = answer(call(conn, bus, path, PROPERTIES, "Get", &(iface, name)))?;
+    Ok(m.and_then(|m| m.body().deserialize::<OwnedVariant>().ok())
+        .map(|v| mvalue(&v)))
 }
 
 /// dunst's pause; `None` when the notification daemon is not dunst.
-pub fn dunst_paused(conn: &Connection) -> Option<bool> {
+fn dunst_paused(conn: &Connection) -> Result<Option<bool>, NoAnswer> {
     use tannoy_core::dnd::{DUNST_IFACE, DUNST_PATH, NOTIFICATIONS};
-    get_prop(conn, NOTIFICATIONS, DUNST_PATH, DUNST_IFACE, "paused")?.as_bool()
+    let v = get_prop(conn, NOTIFICATIONS, DUNST_PATH, DUNST_IFACE, "paused")?;
+    Ok(v.and_then(|v| v.as_bool()))
 }
 
 /// mako's modes that are on; `None` when the notification daemon is not
 /// mako.
-pub fn mako_modes(conn: &Connection) -> Option<MValue> {
+fn mako_modes(conn: &Connection) -> Result<Option<MValue>, NoAnswer> {
     use tannoy_core::dnd::{MAKO_IFACE, MAKO_PATH, NOTIFICATIONS};
     get_prop(conn, NOTIFICATIONS, MAKO_PATH, MAKO_IFACE, "Modes")
 }
 
 /// The running notification daemon and its do not disturb: swaync, dunst
 /// or mako, whichever answers. `None` when none of them runs.
-pub fn read_dnd(conn: &Connection, mako_mode: &str) -> Option<(&'static str, bool)> {
-    if let Some(d) = swaync_dnd(conn) {
-        return Some(("swaync", d));
+pub fn read_dnd(
+    conn: &Connection,
+    mako_mode: &str,
+) -> Result<Option<(&'static str, bool)>, NoAnswer> {
+    if let Some(d) = swaync_dnd(conn)? {
+        return Ok(Some(("swaync", d)));
     }
-    if !has_owner(conn, tannoy_core::dnd::NOTIFICATIONS) {
-        return None;
+    if !has_owner(conn, tannoy_core::dnd::NOTIFICATIONS)? {
+        return Ok(None);
     }
-    if let Some(d) = dunst_paused(conn) {
-        return Some(("dunst", d));
+    if let Some(d) = dunst_paused(conn)? {
+        return Ok(Some(("dunst", d)));
     }
-    mako_modes(conn).map(|m| ("mako", tannoy_core::dnd::mako_dnd(&m, mako_mode)))
+    Ok(mako_modes(conn)?.map(|m| ("mako", tannoy_core::dnd::mako_dnd(&m, mako_mode))))
 }

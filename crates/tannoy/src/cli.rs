@@ -48,7 +48,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         Some("-V" | "--version" | "version") => {
-            println!("tannoy {}", env!("CARGO_PKG_VERSION"));
+            println!("tannoy {}", tannoy_core::version());
             Ok(0)
         }
         Some("daemon") => crate::daemon::run(),
@@ -256,11 +256,12 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
         .unwrap_or_default()
         .hint();
     let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, flag(args, "--center"));
+    let session = tannoy_core::protocol::Session::current();
     ensure_daemon()?;
     send(&if toggle {
-        Request::Toggle { anchor }
+        Request::Toggle { anchor, session }
     } else {
-        Request::Show { anchor }
+        Request::Show { anchor, session }
     })?;
     Ok(0)
 }
@@ -336,24 +337,29 @@ fn art() -> Result<i32> {
     Ok(0)
 }
 
-/// A snapshot from the daemon.
-fn snapshot() -> Option<Snapshot> {
-    tannoy_core::protocol::request(&Request::Snapshot)
-        .ok()?
+/// A snapshot from the daemon, as it may be shown: without the tracks while
+/// titles are hidden.
+fn snapshot() -> Result<Snapshot> {
+    let s = tannoy_core::protocol::request(&Request::Snapshot)?
         .snapshot
-        .map(|s| *s)
+        .ok_or_else(|| anyhow!("the daemon sent no snapshot"))?;
+    Ok(if s.hidden { s.redacted() } else { *s })
 }
 
 fn status(json: bool) -> Result<i32> {
-    let Some(s) = snapshot() else {
-        if json {
-            println!("null");
-        } else {
-            println!(
-                "The Tannoy daemon is not running (`tannoy bar` or `tannoy daemon` starts it)."
-            );
+    let s = match snapshot() {
+        Ok(s) => s,
+        Err(e) if tannoy_core::transport::daemon_alive() => return Err(e),
+        Err(_) => {
+            if json {
+                println!("null");
+            } else {
+                println!(
+                    "The Tannoy daemon is not running (`tannoy bar` or `tannoy daemon` starts it)."
+                );
+            }
+            return Ok(1);
         }
-        return Ok(1);
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&s)?);
@@ -361,7 +367,7 @@ fn status(json: bool) -> Result<i32> {
     }
     let t = now();
     match s.active_player() {
-        Some(p) if !p.track.is_empty() => {
+        Some(p) if s.hidden || !p.track.is_empty() => {
             let tr = &p.track;
             println!("{:<10}{} ({})", "player", p.name, p.status.as_str());
             if s.hidden {
@@ -443,6 +449,23 @@ fn check(ok: Option<bool>, what: &str, detail: &str) {
     }
 }
 
+/// What the CLI, the daemon and the drawer each were built from, and whether
+/// that is the same.
+fn builds(cli: &str, daemon: Option<&str>, board: Option<&str>) -> (bool, String) {
+    let same = [daemon, board].iter().flatten().all(|v| *v == cli);
+    if same {
+        return (true, cli.to_string());
+    }
+    let mut text = format!("command {cli}");
+    for (who, v) in [("daemon", daemon), ("drawer", board)] {
+        if let Some(v) = v {
+            text.push_str(&format!(", {who} {v}"));
+        }
+    }
+    text.push_str("; run `tannoy restart`, or install both programs again");
+    (false, text)
+}
+
 fn doctor() -> Result<i32> {
     let mut failed = false;
     let (cfg, err) = Config::load();
@@ -472,8 +495,18 @@ fn doctor() -> Result<i32> {
             "not running (`tannoy bar` or a command starts it)"
         },
     );
+    let ping = tannoy_core::protocol::request_within(&Request::Ping, Duration::from_secs(1)).ok();
+    let (same, text) = builds(
+        &tannoy_core::version(),
+        ping.as_ref().and_then(|r| r.version.as_deref()),
+        ping.as_ref().and_then(|r| r.board.as_deref()),
+    );
+    failed |= !same;
+    check(Some(same), "version", &text);
     #[cfg(target_os = "linux")]
-    desktop_checks(&cfg);
+    {
+        failed |= desktop_checks(&cfg, snapshot().ok().as_ref());
+    }
     #[cfg(not(target_os = "linux"))]
     platform_checks(&cfg, alive);
     check(
@@ -510,7 +543,7 @@ fn bus_checks(cfg: &Config) -> bool {
                 },
             );
             match crate::dbus::read_dnd(&conn, &cfg.dnd.mako_mode) {
-                Some((who, d)) => check(
+                Ok(Some((who, d))) => check(
                     Some(true),
                     "do not disturb",
                     &format!(
@@ -523,11 +556,19 @@ fn bus_checks(cfg: &Config) -> bool {
                         }
                     ),
                 ),
-                None => check(
+                Ok(None) => check(
                     None,
                     "do not disturb",
                     "no swaync, dunst or mako running; counts as off",
                 ),
+                Err(crate::dbus::NoAnswer) => {
+                    failed = true;
+                    check(
+                        Some(false),
+                        "do not disturb",
+                        "the notification daemon does not answer",
+                    );
+                }
             }
         }
         Err(e) => {
@@ -538,22 +579,35 @@ fn bus_checks(cfg: &Config) -> bool {
     failed
 }
 
-/// Hyprland, the compositor and waybar.
+/// What screen share hiding amounts to now. The daemon is asked, not this
+/// process's environment: the daemon is what watches.
 #[cfg(target_os = "linux")]
-fn desktop_checks(cfg: &Config) {
-    match tannoy_core::screencast::socket() {
-        Some(_) if cfg.dnd.screen_share => check(
+fn share_check(on: bool, hyprland: bool, watched: Option<bool>) -> (Option<bool>, &'static str) {
+    match (on, hyprland, watched) {
+        (false, _, _) => (None, "dnd.screen_share is off"),
+        (_, false, _) => (None, "not under Hyprland; shares are not seen"),
+        (_, _, None) => (None, "not watched for: the daemon is not running"),
+        (_, _, Some(true)) => (
             Some(true),
-            "screen share",
-            "titles hide while the screen is shared",
+            "watched for; titles hide while the screen is shared",
         ),
-        Some(_) => check(None, "screen share", "dnd.screen_share is off"),
-        None => check(
-            None,
-            "screen share",
-            "not under Hyprland; shares are not seen",
+        (_, _, Some(false)) => (
+            Some(false),
+            "the daemon is not connected to Hyprland; run `tannoy restart`",
         ),
     }
+}
+
+/// Hyprland, the compositor and waybar. True when a check failed.
+#[cfg(target_os = "linux")]
+fn desktop_checks(cfg: &Config, snap: Option<&Snapshot>) -> bool {
+    let (ok, text) = share_check(
+        cfg.dnd.screen_share,
+        bar_anchor::compositor() == Some("Hyprland"),
+        snap.map(|s| s.share_watch),
+    );
+    check(ok, "screen share", text);
+    let failed = ok == Some(false);
     match bar_anchor::compositor() {
         Some("Hyprland") => check(
             Some(true),
@@ -618,6 +672,7 @@ fn desktop_checks(cfg: &Config) {
             ),
         );
     }
+    failed
 }
 
 #[cfg(target_os = "linux")]
@@ -645,7 +700,7 @@ fn platform_checks(cfg: &Config, alive: bool) {
         "Music and Spotify"
     };
     let players = alive
-        .then(snapshot)
+        .then(|| snapshot().ok())
         .flatten()
         .map(|s| {
             s.players
@@ -740,6 +795,24 @@ mod tests {
                 assert!(text.contains(bare), "{file} does not mention `{w}`");
             }
         }
+    }
+
+    #[test]
+    fn builds_that_differ_are_told_apart() {
+        assert!(builds("0.2.0 (a)", Some("0.2.0 (a)"), None).0);
+        let (same, text) = builds("0.2.0 (a)", Some("0.1.0"), Some("0.2.0 (a)"));
+        assert!(!same);
+        assert!(text.contains("daemon 0.1.0") && text.contains("tannoy restart"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn share_hiding_is_only_ok_when_the_daemon_watches() {
+        assert_eq!(share_check(true, true, Some(true)).0, Some(true));
+        assert_eq!(share_check(true, true, Some(false)).0, Some(false));
+        assert_eq!(share_check(true, true, None).0, None);
+        assert_eq!(share_check(true, false, Some(false)).0, None);
+        assert_eq!(share_check(false, true, Some(false)).0, None);
     }
 
     #[test]

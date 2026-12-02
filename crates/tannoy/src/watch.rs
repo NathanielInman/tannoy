@@ -64,28 +64,81 @@ const CHANGES: u32 = libc::IN_CLOSE_WRITE
 /// The watched directory itself went away.
 const GONE: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED;
 
+/// Waits until something is created in `dir`, or `dir` itself is. Returns
+/// at once when `ready` already is, asked once the watch is armed so nothing
+/// falls in between. False when inotify cannot be used.
+pub fn wait_for_child(dir: &Path, ready: impl Fn() -> bool) -> bool {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    const NEW: u32 = libc::IN_CREATE | libc::IN_MOVED_TO;
+    let Some(ino) = Inotify::new() else {
+        return false;
+    };
+    let inside = dir.is_dir();
+    let armed = if inside {
+        ino.add(dir, NEW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF)
+    } else {
+        ino.add(parent, NEW)
+    };
+    if !armed {
+        return false;
+    }
+    // It may have appeared while the parent's watch was being made.
+    if ready() || inside != dir.is_dir() {
+        return true;
+    }
+    loop {
+        match ino.read() {
+            Some(evs) if inside || evs.iter().any(|(_, n)| *n == name) => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+}
+
 /// Calls `changed` whenever `file` is written, created, replaced or removed,
 /// and once each time the watch on its directory starts (the file may have
-/// changed while nothing watched it). Waits for the directory to appear
-/// when it does not exist yet. Blocks for good; run it on its own thread.
-/// Returns only when inotify cannot be used.
+/// changed while nothing watched it). A symbolic link's target is watched
+/// too. Waits for the directory to appear when it does not exist yet. Blocks
+/// for good; run it on its own thread. Returns only when inotify cannot be
+/// used.
 pub fn watch_file(file: &Path, changed: impl Fn()) {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
         return;
     };
     let name = name.to_string_lossy();
+    // Where the file really is, when it is a link (a dot-files checkout).
+    let target = || {
+        std::fs::canonicalize(file)
+            .ok()
+            .filter(|t| std::fs::canonicalize(dir).is_ok_and(|d| t.parent() != Some(&d)))
+    };
     loop {
         let Some(ino) = Inotify::new() else { return };
         if dir.is_dir() {
             if !ino.add(dir, CHANGES | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) {
                 return;
             }
+            let linked = target();
+            let linked_name = linked
+                .as_ref()
+                .and_then(|t| t.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            if let Some(dir) = linked.as_ref().and_then(|t| t.parent()) {
+                ino.add(dir, CHANGES);
+            }
             changed();
             while let Some(evs) = ino.read() {
-                if evs.iter().any(|(_, n)| *n == name) {
+                if evs
+                    .iter()
+                    .any(|(_, n)| *n == name || Some(n) == linked_name.as_ref())
+                {
                     changed();
                 }
-                if evs.iter().any(|(m, _)| m & GONE != 0) {
+                // The directory went away, or the link points elsewhere.
+                if evs.iter().any(|(m, _)| m & GONE != 0) || target() != linked {
                     break;
                 }
             }
@@ -161,5 +214,46 @@ mod tests {
         std::fs::rename(dir.join(".config.toml.new"), &file).unwrap();
         assert!(wait(), "no call for a rename over the file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sees_a_change_behind_a_link() {
+        let root = std::env::temp_dir().join(format!("tannoy-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dots, dir) = (root.join("dots"), root.join("config"));
+        std::fs::create_dir_all(&dots).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dots.join("tannoy.toml"), "").unwrap();
+        let file = dir.join("config.toml");
+        std::os::unix::fs::symlink(dots.join("tannoy.toml"), &file).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            watch_file(&file, move || {
+                let _ = tx.send(());
+            })
+        });
+        let wait = || rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+        assert!(wait(), "no call when the watch started");
+        std::fs::write(dots.join("tannoy.toml"), "[bar]\n").unwrap();
+        assert!(wait(), "no call for an edit of the link's target");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn waits_for_a_directory_or_a_child_of_it() {
+        let root = std::env::temp_dir().join(format!("tannoy-child-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("hypr");
+        for step in [dir.clone(), dir.join("instance")] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let d = dir.clone();
+            std::thread::spawn(move || tx.send(wait_for_child(&d, || false)));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::create_dir(&step).unwrap();
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(true));
+        }
+        assert!(wait_for_child(&dir, || true));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

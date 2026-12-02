@@ -16,10 +16,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tannoy_core::config::Config;
 use tannoy_core::model::Player;
-use tannoy_core::protocol::{Event, Reply, Request, SubKind};
+use tannoy_core::protocol::{Event, Reply, Request, Session, SubKind};
 use tannoy_core::state::{Effect, Model};
 use tannoy_core::transport::{Auth, Listener, Stream};
-use tannoy_core::{art, mpris, paths};
+use tannoy_core::{art, mpris, paths, text};
+
+/// Cover fetches running at once. One stuck on a mount that hangs costs its
+/// thread until the mount answers; this is how many it may cost.
+const ART_FETCHES: u32 = 4;
 
 /// How often the position is read while the drawer is open.
 const POSITION_EVERY: Duration = Duration::from_secs(1);
@@ -37,6 +41,9 @@ pub(crate) struct State {
     pending: Option<Event>,
     board_started: Option<Instant>,
     position_busy: bool,
+    fetching: u32,
+    /// Names the next subscriber.
+    next_sub: u64,
 }
 
 pub struct Daemon {
@@ -70,12 +77,15 @@ const SUB_QUEUE: usize = 64;
 /// reader that stops reading never holds up the state lock (and with it
 /// every other bar and the drawer).
 struct Sub {
+    id: u64,
+    /// The build it said it is.
+    version: Option<String>,
     tx: std::sync::mpsc::SyncSender<String>,
     writer: std::thread::JoinHandle<()>,
 }
 
 impl Sub {
-    fn new(mut s: Stream) -> Sub {
+    fn new(id: u64, version: Option<String>, mut s: Stream) -> Sub {
         let (tx, rx) = std::sync::mpsc::sync_channel::<String>(SUB_QUEUE);
         let writer = std::thread::spawn(move || {
             for line in rx {
@@ -83,8 +93,16 @@ impl Sub {
                     break;
                 }
             }
+            // The thread that reads from it holds it open too; this is what
+            // tells both ends that it is over.
+            let _ = s.shutdown(std::net::Shutdown::Both);
         });
-        Sub { tx, writer }
+        Sub {
+            id,
+            version,
+            tx,
+            writer,
+        }
     }
 
     /// Queues a line; false when the subscriber is gone or stuck.
@@ -94,7 +112,7 @@ impl Sub {
 
     /// Waits until everything queued is written, or the socket gave up.
     fn finish(self) {
-        let Sub { tx, writer } = self;
+        let Sub { tx, writer, .. } = self;
         drop(tx);
         let _ = writer.join();
     }
@@ -119,7 +137,7 @@ fn load_pick() -> Option<String> {
 }
 
 fn save_pick(picked: Option<&str>) {
-    let _ = std::fs::create_dir_all(paths::state_dir());
+    let _ = paths::private_dir(&paths::state_dir());
     let body = serde_json::json!({ "picked": picked });
     let _ = std::fs::write(paths::state_file(), format!("{body}\n"));
 }
@@ -152,7 +170,14 @@ pub(crate) fn refresh(d: &Shared, st: &mut State) {
     });
     for e in effects {
         match e {
-            Effect::FetchArt(url) => fetch_art(d.clone(), url, st.m.cfg.art.timeout),
+            Effect::FetchArt { url, seq } => {
+                if st.fetching < ART_FETCHES {
+                    st.fetching += 1;
+                    fetch_art(d.clone(), url, seq, st.m.cfg.art.timeout);
+                } else {
+                    eprintln!("tannoy: no art: {ART_FETCHES} fetches are stuck");
+                }
+            }
             Effect::Bar(line) => {
                 broadcast(&mut st.bars, &line);
             }
@@ -174,7 +199,7 @@ pub(crate) fn refresh(d: &Shared, st: &mut State) {
 /// Copies or downloads the art on a helper thread. A local file may be
 /// announced a moment before the player finishes writing it, so those get
 /// a few tries.
-fn fetch_art(d: Shared, url: String, timeout: u64) {
+fn fetch_art(d: Shared, url: String, seq: u64, timeout: u64) {
     std::thread::spawn(move || {
         let local = matches!(art::source(&url), Some(art::Source::File(_)));
         let tries = if local { 4 } else { 1 };
@@ -188,14 +213,16 @@ fn fetch_art(d: Shared, url: String, timeout: u64) {
                 break;
             }
         }
-        match result {
-            Ok(p) => {
-                let mut st = d.lock();
-                if st.m.art_fetched(&url, p.display().to_string()) {
-                    refresh(&d, &mut st);
-                }
-            }
-            Err(e) => eprintln!("tannoy: no art from {url}: {e:#}"),
+        if let Err(e) = &result {
+            eprintln!("tannoy: no art from {}: {e:#}", text::short(&url));
+        }
+        let mut st = d.lock();
+        st.fetching -= 1;
+        if st
+            .m
+            .art_fetched(seq, result.ok().map(|p| p.display().to_string()))
+        {
+            refresh(&d, &mut st);
         }
     });
 }
@@ -240,8 +267,9 @@ fn ticker(d: Shared) {
                 let pos = d.source.position(&p);
                 let mut st = d.lock();
                 st.position_busy = false;
+                let track = (p.track.id.as_str(), p.track.title.as_str());
                 if let Ok(pos) = pos
-                    && st.m.position(&p.bus, pos, tannoy_core::now())
+                    && st.m.position(&p.bus, Some(track), pos, tannoy_core::now())
                 {
                     refresh(&d, &mut st);
                 }
@@ -271,8 +299,9 @@ fn reload_config(d: &Shared) {
     }
 }
 
-/// Starts `tannoy-board`, preferring the one installed next to `tannoy`.
-fn spawn_board() {
+/// Starts `tannoy-board`, preferring the one installed next to `tannoy`, in
+/// the session the click came from.
+fn spawn_board(session: Option<&Session>) {
     let exe = paths::exe();
     let local = exe
         .as_ref()
@@ -285,6 +314,19 @@ fn spawn_board() {
     let log = paths::board_log();
     let mut cmd = std::process::Command::new(&bin);
     cmd.stdin(std::process::Stdio::null());
+    for (var, value) in session.map(Session::vars).into_iter().flatten() {
+        match value {
+            Some(v) => cmd.env(var, v),
+            None => cmd.env_remove(var),
+        };
+    }
+    // A development daemon's drawer leaves the installed ones alone.
+    if let Some(dir) = std::env::var_os("TANNOY_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        cmd.env(
+            "BAR_ANCHOR_RUNTIME_DIR",
+            std::path::PathBuf::from(dir).join("bar-anchor"),
+        );
+    }
     if let Ok(f) = paths::open_log(&log)
         && let Ok(f2) = f.try_clone()
     {
@@ -302,7 +344,7 @@ fn spawn_board() {
 
 /// Delivers a show or toggle to the drawer, starting it when none is
 /// connected.
-fn to_board(st: &mut State, ev: Event) {
+fn to_board(st: &mut State, ev: Event, session: Option<Session>) {
     if broadcast(&mut st.boards, &event_line(&ev)) > 0 {
         return;
     }
@@ -319,7 +361,7 @@ fn to_board(st: &mut State, ev: Event) {
         .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
     {
         st.board_started = Some(Instant::now());
-        spawn_board();
+        spawn_board(session.as_ref());
     }
 }
 
@@ -343,6 +385,15 @@ fn active(d: &Shared) -> Result<Player> {
         .ok_or_else(|| anyhow!("no player is running"))
 }
 
+/// The player's position now, read fresh: it is only polled while the drawer
+/// is open.
+fn position_now(d: &Shared, p: &Player) -> u64 {
+    d.source
+        .position(p)
+        .map(|x| x.max(0) as u64)
+        .unwrap_or_else(|_| p.position_now(tannoy_core::now()))
+}
+
 /// Moves to `target` microseconds, clamped to the track.
 fn seek_to(d: &Shared, p: &Player, current: u64, target: i64) -> Result<()> {
     if !p.can_seek {
@@ -355,13 +406,19 @@ fn seek_to(d: &Shared, p: &Player, current: u64, target: i64) -> Result<()> {
     }
     d.source.control(p, Control::Position { target, current })?;
     let mut st = d.lock();
-    st.m.position(&p.bus, target, tannoy_core::now());
+    let track = (p.track.id.as_str(), p.track.title.as_str());
+    st.m.position(&p.bus, Some(track), target, tannoy_core::now());
     refresh(d, &mut st);
     Ok(())
 }
 
 fn control(d: &Shared, req: Request) -> Result<()> {
     let p = active(d)?;
+    // Until it answers, what it can do is unknown: say that instead of "no
+    // next track". Play and pause go through either way.
+    if !matches!(req, Request::PlayPause) && !d.lock().m.is_loaded(&p.bus) {
+        return Err(anyhow!("{} is not answering", p.name));
+    }
     let send = |c: Control| d.source.control(&p, c);
     match req {
         Request::PlayPause => send(Control::PlayPause),
@@ -392,20 +449,51 @@ fn control(d: &Shared, req: Request) -> Result<()> {
             send(Control::Loop(next))
         }
         Request::Seek { offset } => {
-            // Read the position fresh: it is only polled while the drawer
-            // is open.
-            let now = d
-                .source
-                .position(&p)
-                .map(|x| x.max(0) as u64)
-                .unwrap_or_else(|_| p.position_now(tannoy_core::now()));
-            seek_to(d, &p, now, now as i64 + (offset * 1e6) as i64)
+            let now = position_now(d, &p);
+            let at = i64::try_from(now).unwrap_or(i64::MAX);
+            seek_to(d, &p, now, at.saturating_add((offset * 1e6) as i64))
         }
         Request::SetPosition { position } => {
-            let now = p.position_now(tannoy_core::now());
+            let now = position_now(d, &p);
             seek_to(d, &p, now, (position * 1e6) as i64)
         }
         _ => Ok(()),
+    }
+}
+
+/// Adds a subscriber and sends it where things stand. `None` when it is gone
+/// already.
+fn subscribe(d: &Shared, kind: SubKind, version: Option<String>, w: Stream) -> Option<u64> {
+    let mut st = d.lock();
+    st.next_sub += 1;
+    let id = st.next_sub;
+    let sub = Sub::new(id, version, w);
+    match kind {
+        SubKind::Board => {
+            let mut ok = sub.send(&event_line(&Event::Snapshot {
+                snapshot: Box::new(st.m.snap.clone()),
+            }));
+            if let Some(p) = st.pending.take() {
+                ok &= sub.send(&event_line(&p));
+            }
+            ok.then(|| st.boards.push(sub))?;
+        }
+        SubKind::Bar => {
+            let line = st.m.bar_line().to_string();
+            (line.is_empty() || sub.send(&line)).then(|| st.bars.push(sub))?;
+        }
+    }
+    Some(id)
+}
+
+/// A subscriber's connection ended. With the last drawer goes the reading of
+/// positions for it.
+fn unsubscribe(d: &Shared, id: u64) {
+    let mut st = d.lock();
+    st.bars.retain(|s| s.id != id);
+    st.boards.retain(|s| s.id != id);
+    if st.boards.is_empty() {
+        st.visible = false;
     }
 }
 
@@ -418,8 +506,8 @@ fn handle(d: Shared, auth: &Auth, stream: Stream) {
     if !auth.check(&mut reader) {
         return;
     }
-    for line in reader.lines() {
-        let Ok(line) = line else { return };
+    let mut lines = reader.lines();
+    while let Some(Ok(line)) = lines.next() {
         if line.trim().is_empty() {
             continue;
         }
@@ -436,8 +524,9 @@ fn handle(d: Shared, auth: &Auth, stream: Stream) {
         };
         let reply = match req {
             Request::Ping => Reply {
-                version: Some(env!("CARGO_PKG_VERSION").into()),
+                version: Some(tannoy_core::version()),
                 stale: paths::exe_replaced(),
+                board: d.lock().boards.iter().find_map(|b| b.version.clone()),
                 ..Reply::ok()
             },
             Request::Quit => {
@@ -455,38 +544,23 @@ fn handle(d: Shared, auth: &Auth, stream: Stream) {
                 art: d.lock().m.art_line().map(String::from),
                 ..Reply::ok()
             },
-            Request::Subscribe { kind } => {
+            Request::Subscribe { kind, version } => {
                 let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut st = d.lock();
-                match kind {
-                    SubKind::Board => {
-                        let sub = Sub::new(writer);
-                        let mut ok = sub.send(&event_line(&Event::Snapshot {
-                            snapshot: Box::new(st.m.snap.clone()),
-                        }));
-                        if let Some(p) = st.pending.take() {
-                            ok &= sub.send(&event_line(&p));
-                        }
-                        if ok {
-                            st.boards.push(sub);
-                        }
-                    }
-                    SubKind::Bar => {
-                        let sub = Sub::new(writer);
-                        let line = st.m.bar_line().to_string();
-                        if line.is_empty() || sub.send(&line) {
-                            st.bars.push(sub);
-                        }
-                    }
-                }
+                let Some(id) = subscribe(&d, kind, version, writer) else {
+                    return;
+                };
+                // It sends nothing more; this is how its end is noticed at
+                // once instead of at the next line nobody reads.
+                while let Some(Ok(_)) = lines.next() {}
+                unsubscribe(&d, id);
                 return;
             }
-            Request::Toggle { anchor } => {
-                to_board(&mut d.lock(), Event::Toggle { anchor });
+            Request::Toggle { anchor, session } => {
+                to_board(&mut d.lock(), Event::Toggle { anchor }, session);
                 Reply::ok()
             }
-            Request::Show { anchor } => {
-                to_board(&mut d.lock(), Event::Show { anchor });
+            Request::Show { anchor, session } => {
+                to_board(&mut d.lock(), Event::Show { anchor }, session);
                 Reply::ok()
             }
             Request::Hide => {
@@ -548,13 +622,18 @@ pub fn run() -> Result<i32> {
         eprintln!("tannoy: {e}");
     }
     #[cfg(target_os = "linux")]
-    let dnd = crate::desktop::dnd_now(&bus, &cfg.dnd.mako_mode);
+    let (dnd, dnd_known) = crate::desktop::dnd_at_start(&bus, &cfg.dnd.mako_mode);
     // Do not disturb is read from Linux notification daemons only.
     #[cfg(not(target_os = "linux"))]
     let dnd = false;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut m = Model::new(cfg, cfg_error, load_pick(), dnd);
+    // Before anything is shown: a share the last daemon saw still hides.
+    #[cfg(target_os = "linux")]
+    let shares = crate::desktop::shares_at_start(&mut m);
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(State {
-            m: Model::new(cfg, cfg_error, load_pick(), dnd),
+            m,
             visible: false,
             ready: false,
             boards: vec![],
@@ -562,6 +641,8 @@ pub fn run() -> Result<i32> {
             pending: None,
             board_started: None,
             position_busy: false,
+            fetching: 0,
+            next_sub: 0,
         }),
         cv: Condvar::new(),
         source,
@@ -571,7 +652,7 @@ pub fn run() -> Result<i32> {
     // Watch first, then scan, so nothing that changes in between is lost.
     d.source.watch(&d);
     #[cfg(target_os = "linux")]
-    crate::desktop::watch(&d, &d.bus);
+    crate::desktop::watch(&d, &d.bus, shares, dnd_known);
     {
         let d = d.clone();
         std::thread::spawn(move || {
@@ -646,7 +727,7 @@ mod tests {
     #[test]
     fn subscribers_get_lines_in_order() {
         let (a, b) = pair();
-        let mut subs = vec![Sub::new(a)];
+        let mut subs = vec![Sub::new(1, None, a)];
         assert_eq!(broadcast(&mut subs, "one"), 1);
         assert_eq!(broadcast(&mut subs, "two"), 1);
         subs.pop().unwrap().finish();
@@ -660,7 +741,7 @@ mod tests {
         // blocks, the queue fills, and the subscriber is dropped, while
         // every broadcast returns at once.
         let (a, unread) = pair();
-        let mut subs = vec![Sub::new(a)];
+        let mut subs = vec![Sub::new(1, None, a)];
         let big = "x".repeat(64 * 1024);
         let start = Instant::now();
         for _ in 0..(SUB_QUEUE + 40) {

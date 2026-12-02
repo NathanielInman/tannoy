@@ -24,6 +24,16 @@ pub mod waybar;
 
 pub use bar_anchor::{Anchor, Edge};
 
+/// This build: the version, and the commit it was built from when known.
+/// The daemon, the drawer and the CLI each report theirs, so `tannoy doctor`
+/// can tell when one was left behind by an install.
+pub fn version() -> String {
+    match env!("TANNOY_COMMIT") {
+        "" => env!("CARGO_PKG_VERSION").into(),
+        commit => format!("{} ({commit})", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 /// Unix time in seconds.
 pub fn now() -> f64 {
     std::time::SystemTime::now()

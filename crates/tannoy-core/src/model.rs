@@ -211,6 +211,8 @@ pub struct Snapshot {
     pub hidden: bool,
     /// A screen share is running (seen through Hyprland).
     pub sharing: bool,
+    /// Screen shares are being watched for: Hyprland's event socket is open.
+    pub share_watch: bool,
     /// The active track's cover, cached on disk.
     pub art: Option<String>,
     pub config_error: Option<String>,

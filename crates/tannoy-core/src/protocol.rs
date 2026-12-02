@@ -26,14 +26,21 @@ pub enum Request {
     Snapshot,
     Subscribe {
         kind: SubKind,
+        /// The subscriber's build ([`crate::version`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
     },
     Toggle {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
     },
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
     },
     Hide,
     /// The drawer reports whether it is on screen; the daemon reads the
@@ -78,6 +85,48 @@ pub enum Request {
     Quit,
 }
 
+/// The desktop session a click came from, for starting the drawer in it: the
+/// daemon may have started before that session, or in an earlier one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct Session {
+    pub wayland_display: Option<String>,
+    pub hyprland: Option<String>,
+    pub sway: Option<String>,
+    pub niri: Option<String>,
+}
+
+impl Session {
+    const VARS: [&'static str; 4] = [
+        "WAYLAND_DISPLAY",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "SWAYSOCK",
+        "NIRI_SOCKET",
+    ];
+
+    /// This process's session, or `None` outside a Wayland one.
+    pub fn current() -> Option<Session> {
+        let [w, h, s, n] = Self::VARS.map(|v| std::env::var(v).ok().filter(|v| !v.is_empty()));
+        w.is_some().then_some(Session {
+            wayland_display: w,
+            hyprland: h,
+            sway: s,
+            niri: n,
+        })
+    }
+
+    /// The variables to set (or, with `None`, unset) to run something in it.
+    pub fn vars(&self) -> [(&'static str, Option<&str>); 4] {
+        let values = [
+            self.wayland_display.as_deref(),
+            self.hyprland.as_deref(),
+            self.sway.as_deref(),
+            self.niri.as_deref(),
+        ];
+        std::array::from_fn(|i| (Self::VARS[i], values[i]))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Reply {
     pub ok: bool,
@@ -93,6 +142,9 @@ pub struct Reply {
     /// it is running old code and should be restarted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// In a `ping` reply: the connected drawer's build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
 }
 
 impl Reply {
@@ -149,12 +201,16 @@ pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
     exchange(crate::transport::connect_to(&path, Some(timeout))?, req)
 }
 
+/// Longer than the daemon takes at its slowest: 3 seconds for its first scan,
+/// 3 to read a position and 3 for the command itself.
+const PATIENCE: Duration = Duration::from_secs(12);
+
 /// Sends one request and reads one reply, with the friendly error when the
 /// daemon is not running.
 pub fn request(req: &Request) -> Result<Reply> {
     let s = crate::transport::connect()?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    s.set_read_timeout(Some(PATIENCE))?;
+    s.set_write_timeout(Some(PATIENCE))?;
     exchange(s, req)
 }
 
@@ -164,14 +220,22 @@ fn exchange(mut s: crate::transport::Stream, req: &Request) -> Result<Reply> {
     s.write_all(line.as_bytes())?;
     let mut reader = BufReader::new(s);
     let mut out = String::new();
-    reader.read_line(&mut out)?;
+    reader.read_line(&mut out).map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            anyhow!("the daemon did not answer")
+        }
+        _ => e.into(),
+    })?;
     serde_json::from_str(&out).map_err(|e| anyhow!("bad reply from daemon: {e}"))
 }
 
 /// Subscribes and yields raw lines until the daemon goes away.
 pub fn subscribe_raw(kind: SubKind) -> Result<impl Iterator<Item = std::io::Result<String>>> {
     let mut s = crate::transport::connect()?;
-    let mut line = serde_json::to_string(&Request::Subscribe { kind })?;
+    let mut line = serde_json::to_string(&Request::Subscribe {
+        kind,
+        version: Some(crate::version()),
+    })?;
     line.push('\n');
     s.write_all(line.as_bytes())?;
     Ok(BufReader::new(s).lines())
@@ -192,8 +256,18 @@ mod tests {
     #[test]
     fn request_shapes() {
         let r: Request = serde_json::from_str(r#"{"cmd":"toggle"}"#).unwrap();
-        assert_eq!(r, Request::Toggle { anchor: None });
-        let s = serde_json::to_string(&Request::Subscribe { kind: SubKind::Bar }).unwrap();
+        assert_eq!(
+            r,
+            Request::Toggle {
+                anchor: None,
+                session: None
+            }
+        );
+        let s = serde_json::to_string(&Request::Subscribe {
+            kind: SubKind::Bar,
+            version: None,
+        })
+        .unwrap();
         assert_eq!(s, r#"{"cmd":"subscribe","kind":"bar"}"#);
         let s = serde_json::to_string(&Request::Seek { offset: -5.0 }).unwrap();
         assert_eq!(s, r#"{"cmd":"seek","offset":-5.0}"#);
@@ -205,7 +279,26 @@ mod tests {
             r#"{"cmd":"show","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"width":2560,"height":1440,"reserved":[0,0,0,24],"center":false}}"#,
         )
         .unwrap();
-        assert!(matches!(r, Request::Show { anchor: Some(_) }));
+        assert!(matches!(
+            r,
+            Request::Show {
+                anchor: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_session_sets_and_unsets() {
+        let s = Session {
+            wayland_display: Some("wayland-2".into()),
+            hyprland: Some("sig".into()),
+            ..Default::default()
+        };
+        assert_eq!(s.vars()[0], ("WAYLAND_DISPLAY", Some("wayland-2")));
+        assert_eq!(s.vars()[2], ("SWAYSOCK", None));
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Session>(&json).unwrap(), s);
     }
 
     #[test]
