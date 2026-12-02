@@ -191,7 +191,11 @@ impl Config {
                 Ok(c) => (c, None),
                 Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
             },
-            Err(_) => (Config::default(), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+            Err(e) => (
+                Config::default(),
+                Some(format!("cannot read {}: {e}", path.display())),
+            ),
         }
     }
 
@@ -204,6 +208,16 @@ impl Config {
                 .ignore
                 .iter()
                 .any(|i| i.eq_ignore_ascii_case(&key) || i.eq_ignore_ascii_case(suffix))
+    }
+
+    /// The output command, when its program is there to run. The default
+    /// names a script of the author's waybar setup; without it the drawer
+    /// has no Change button.
+    pub fn runnable_output_command(&self) -> Option<String> {
+        self.output_command().filter(|c| {
+            let program = c.split_whitespace().next().unwrap_or_default();
+            !program.starts_with('/') || std::path::Path::new(program).exists()
+        })
     }
 
     /// The output command with a leading `~/` expanded.
@@ -278,5 +292,9 @@ mod tests {
         let mut c = Config::default();
         c.output.command = " ".into();
         assert!(c.output_command().is_none());
+        c.output.command = "/nonexistent/switch output".into();
+        assert!(c.output_command().is_some() && c.runnable_output_command().is_none());
+        c.output.command = "pavucontrol".into();
+        assert!(c.runnable_output_command().is_some());
     }
 }
