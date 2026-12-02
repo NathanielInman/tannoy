@@ -40,6 +40,7 @@ monitor captures of swaync, dunst and mako, wpctl output, waybar CSS). D-Bus val
 `MValue`s in `dbus.rs`; everything after that is testable without a bus.
 Add a recorded sample when you touch a parser.
 
+`tools/fake-desktop.py` is a Hyprland event socket and a swaync for e2e.
 `tools/fake-player.py` owns an MPRIS name and behaves like a player (it
 needs python-gobject). Use it instead of pressing play on real media.
 
@@ -59,12 +60,18 @@ with `[art] signal = 0` keeps a dev daemon from signalling the real waybar.
   downloads run on their own thread.
 - `tannoy art` runs on waybar's main thread: it must answer in well under a
   second and never start the daemon.
+- What a player sends is untrusted (a web page writes it): clean it where it
+  is parsed, and never touch its files under the daemon's lock.
+- "No answer" is not "no": a read that times out keeps what was known, and
+  hiding stays on when in doubt.
 - Do not disturb and screen shares hide titles and covers everywhere they
   reach the screen. A new surface that shows track text checks
   `snapshot.hidden`.
 - Hands off other programs: Tannoy reads notification daemons, Hyprland
   and waybar but never changes their state (no `SetDnd`, no compositor
-  commands), and never calls a name nobody owns (the bus could start it). Users
+  commands; the one exception is the mouse binds `bar_anchor::outside` has in
+  Hyprland while the drawer is open, which must go when it closes or exits),
+  and never calls a name nobody owns (the bus could start it). Users
   run different tools alongside it; the only things it sends are the player
   controls the user asks for, waybar's redraw signal and the user's own
   `output.command`.
@@ -90,7 +97,8 @@ Commits are conventional, scoped by area: `anchor`, `core`, `mpris`,
 
 The suite targets Linux, Windows and macOS. `platforms` in
 `docs/assets/suite.toml` lists where this app builds today, and `planned`
-what a port still owes; CI and the pre-push hook hold it to `platforms`.
+what a port still owes; CI and the pre-push hook hold it to `platforms`. The Windows and macOS ports
+here are frozen: keep them compiling, add nothing to them.
 
 - Turn the hook on once per clone: `git config core.hooksPath .githooks`.
   Before a push it runs clippy for every platform listed (needs

@@ -19,6 +19,10 @@ retired = [
 # Where it builds and is checked today: the pre-push hook and CI hold it to
 # this list. The suite targets Linux, Windows and macOS; a port moves a
 # platform here from `planned`.
+#
+# Windows and macOS here are the daemon and the CLI, never run on a real
+# desktop, and frozen: no bar, drawer, do not disturb or screen share hiding
+# is planned for them, so nothing is in `planned`.
 platforms = ["linux", "windows", "macos"]
 planned = []
 # Its stow package in dot-files, or "" when it needs none.

@@ -9,8 +9,9 @@ this is the spec.
 ## Goals
 
 1. **Signals, not polling.** Metadata, state, players and do not disturb all
-   arrive as D-Bus signals. Nothing samples on a timer while the drawer is
-   closed.
+   arrive as signals. Nothing samples on a timer while the drawer is
+   closed. (After a screen share the daemon wakes a few times to learn
+   whether it is over; see Screen share.)
 2. **The player you meant.** Commands and the bar follow the user's pick,
    else the most recently playing player, so two open players never fight
    over the media keys.
@@ -21,7 +22,8 @@ this is the spec.
 5. **Hands off.** Tannoy reads other programs (players, the notification
    daemon, Hyprland,
    waybar's stylesheet) and changes none of them except through the player
-   controls the user presses.
+   controls the user presses. One exception: while the drawer is open it has
+   three mouse binds in Hyprland (see Anchoring), which go when it closes.
 
 ## Non-goals
 
@@ -38,7 +40,7 @@ this is the spec.
 flowchart LR
   P["MPRIS players"] -- "PropertiesChanged, Seeked" --> D["tannoy daemon"]
   S["swaync, dunst or mako"] -- "SubscribeV2, PropertiesChanged" --> D
-  Y["Hyprland event socket"] -- "screencast, screencastv2" --> D
+  Y["Hyprland event socket"] -- "screencast" --> D
   N["dbus-daemon"] -- "NameOwnerChanged" --> D
   D <-- "local socket, JSON lines" --> B["tannoy-board (GTK4 layer-shell)"]
   D -- socket --> W["tannoy bar<br/>waybar custom module"]
@@ -65,8 +67,13 @@ flowchart LR
 | Cover cache | `$XDG_CACHE_HOME/tannoy/art/` | `TANNOY_CACHE_DIR` |
 | Socket | `$XDG_RUNTIME_DIR/tannoy/tannoy.sock` | `TANNOY_RUNTIME_DIR` |
 | Daemon lock | `$XDG_RUNTIME_DIR/tannoy/daemon.lock` | `TANNOY_RUNTIME_DIR` |
+| The share now running | `$XDG_RUNTIME_DIR/tannoy/share` | `TANNOY_RUNTIME_DIR` |
 
-The runtime directory is mode 0700 and the socket 0600. The daemon holds an
+The runtime, state and cover directories are mode 0700, the socket and the
+logs 0600. With `TANNOY_RUNTIME_DIR` set the drawer also keeps its part of
+what the drawers share (`BAR_ANCHOR_RUNTIME_DIR`) there, so a development
+drawer neither closes the installed ones nor clears their mouse binds. The
+daemon holds an
 `flock` on the lock file for its lifetime: the bar module and a media key can
 both start a daemon at the same moment, and the loser exits instead of
 unlinking the winner's socket.
@@ -78,6 +85,11 @@ daemon starts first (the unit, the bar, a media key) is the one, and the
 unit neither loops nor reports a failure when it is not.
 
 ## Platforms
+
+Linux is what Tannoy is made for. The Windows and macOS builds are
+**experimental and frozen**: a daemon and a CLI that CI builds and tests and
+nobody has run on a real desktop. They stay as long as they cost nothing;
+no bar or drawer is planned for them.
 
 Players reach the daemon through one trait, `Source` (`crates/tannoy/src/source.rs`):
 it starts the watchers, reads the players there are, reads a position on
@@ -137,7 +149,24 @@ Signals carry the sender's unique name (`:1.39`), so loading a player first
 asks `GetNameOwner` and records the mapping, then calls `GetAll` on both
 interfaces. Loading runs on a helper thread: a hung player costs a thread,
 never the bar. `org.mpris.MediaPlayer2.playerctld` is always ignored because
-it mirrors another player.
+it mirrors another player. A connection may own several player names; its
+signals go to all of them.
+
+A reply can be older than a signal that arrived while it was on its way, so
+each player has a generation that every signal from it (and its name changing
+hands) moves on. `loaded` applies a reply only if the generation is the one
+it was asked at, and the player is read again otherwise (up to 5 times, then
+the last answer counts). One read of a player runs at a time. A player that
+does not answer within 3 seconds stays tracked but not loaded: it is tried
+again after 2, 5, 15 and 60 seconds and whenever it signals, and commands
+other than play and pause say it is not answering.
+
+Everything a player sends is untrusted: through a browser, any web page
+writes it. Text is cleaned as it is parsed (`text::clean`: control characters
+and line breaks become spaces, bidirectional overrides go, 500 characters at
+most), lists keep 32 entries, a length of a week or more is a live stream's
+and counts as none, and an art URL that cannot be fetched (`data:`) or is over
+4 KB is dropped.
 
 A signal stream that ends is opened again after 2 seconds. If the bus itself
 no longer answers (`GetId` fails: the session ended and left the daemon
@@ -167,20 +196,25 @@ podcast or a talk in a browser tab).
    whatever its state. The key is the bus name after the prefix, up to
    `.instance` and lowercased: `chromium.instance910` is `chromium`, so the
    pick survives a restart.
+   When two running players share a key, picking one by its whole suffix (or
+   its chip) stores the suffix; once that one is gone it counts for the key.
 2. Otherwise a playing player: the first in `players.prefer`, else the one
-   that most recently started playing.
+   that most recently started playing (a player that repeats `Playing` with
+   each track has not).
 3. Otherwise, among the rest: the first in `players.prefer`, then the one
-   that was playing most recently, then paused over stopped, then bus-name
-   order.
+   that stopped playing most recently, then paused over stopped, then
+   bus-name order.
 
 `tannoy pick <query>` matches a key, a bus-name suffix or an `Identity`
 ("Chrome"), exactly or as a prefix, case-insensitively. `auto` (or `none`)
 clears the pick. The pick is saved to `state.json` as `{"picked": "spotify"}`.
 
 Every command goes to the active player. Seeking reads `Position` fresh
-first, clamps the target to the track (one second short of the end, since
+first, for a relative and an absolute target alike, clamps the target to the track (one second short of the end, since
 seeking past it skips the track in most players) and uses `SetPosition` when
-the track id is usable, else `Seek` with the difference.
+the track id is usable, else `Seek` with the difference. The new position is
+kept only if the player still plays that track. A change of `Rate` first
+settles the position at the old rate.
 
 ## The bar
 
@@ -207,6 +241,10 @@ write a new one), and Linux then shows a running copy's `/proc/self/exe` as
   bar starts the new daemon.
 - The drawer exits on `quit`; the daemon starts the new one on the next
   click.
+
+`tannoy --version`, `ping` and the drawer's subscription each carry their
+build (the version and the commit), and `tannoy doctor` fails when the
+command, the daemon and the drawer are not the same one.
 
 `tannoy restart` does the same by hand: it sends `quit`, waits for that
 daemon's end of the socket to close, and starts a new one. A 0.1 daemon does
@@ -243,7 +281,13 @@ title stays off screen. With `dnd.hide = true` (the default):
 - `tannoy art` prints no cover, so the image module hides;
 - the drawer shows a "Hidden" card instead of the cover and title, and keeps
   the controls, players and output row;
-- `tannoy status` prints "hidden while do not disturb is on".
+- `tannoy status` prints "hidden while do not disturb is on" and no track,
+  and `tannoy status --json` has no tracks (`Snapshot::redacted`). The socket
+  itself still carries them, to the drawer.
+
+The drawer leaves the track page at once, without its crossfade, and empties
+it. When the daemon goes away the drawer shows no track until the next one
+says what may be shown.
 
 Tannoy only reads do not disturb; it never sets it.
 
@@ -259,32 +303,66 @@ told apart by its own interface (`tannoy_core::swaync`, `tannoy_core::dnd`):
 
 Before calling any of them the daemon asks `NameHasOwner`: a call to a name
 nobody owns can make the bus start that service, and Tannoy never starts
-other programs. With none running, do not disturb is off.
+other programs. With none running, do not disturb is off. One that runs and
+does not answer is not "off": do not disturb stays as it was (at the start:
+on), and it is asked again after 2, 10 and 30 seconds.
 
 ## Screen share
 
 Under Hyprland the daemon also reads Hyprland's event socket
-(`.socket2.sock` beside the IPC socket), on its own thread, for the lines
-Hyprland writes when a client starts or stops copying the screen:
-`screencast>>STATE,KIND`, and on newer versions `screencastv2>>STATE,KIND,TARGET`
-after each one. One recording can send a pair per monitor, so
-`tannoy_core::screencast::Shares` keeps the set of `KIND,TARGET` running
-(or, with no v2 lines, counts starts and stops) and the screen counts as
-shared from the first start to the last stop. A single screenshot sends
-nothing.
+(`.socket2.sock` beside the IPC socket), on its own thread, for the line
+`screencast>>STATE,KIND`. With `dnd.screen_share = true` (the default), a
+share hides titles exactly as do not disturb does (the bar, `tannoy art`, the
+drawer and `tannoy status`). The snapshot's `sharing` says whether a share is
+running, and `hidden` covers both reasons. The bar's tooltip, the drawer's
+card and `tannoy status` say which one is hiding the title. Notifications are
+left to the notification daemon: Tannoy does not turn on do not disturb for a
+share.
 
-With `dnd.screen_share = true` (the default), a share hides titles exactly
-as do not disturb does (the bar, `tannoy art`, the drawer and
-`tannoy status`), and they come back when the last share stops. The
-snapshot's `sharing` says whether a share is running, and `hidden` covers
-both reasons. The bar's tooltip, the drawer's card and `tannoy status` say
-which one is hiding the title. Notifications are left to the notification
-daemon: Tannoy does not turn on do not disturb for a share.
+**A stop is not the end.** Hyprland sends state 1 when a client's session
+copies its first frame, and 0 when the session ends or has copied no frame
+for 500 ms. Clients wait for something to change on screen before they copy,
+so a slide that stands still "stops" half a second after it appears, and some
+recorders (wf-recorder, and grim for its one picture) open a session per
+frame. `tannoy_core::screencast::Shares` counts starts and stops by kind, and
+after the last stop:
 
-Hyprland reports a share once the client is already copying frames, so the
-first few frames of a share can still show the title. Without Hyprland the
-thread ends at once and shares are not seen. A daemon that starts in the
-middle of a share does not know about it until the next one.
+1. keeps titles hidden for 0.5 seconds;
+2. asks the bar to redraw with nothing new to see (the hidden glyph gains a
+   zero-width space) and waits 1.2 seconds. A client copying that monitor
+   copies the redraw, and Hyprland sends 1: the share is alive, and the next
+   wait is twice as long, up to 30 seconds;
+3. shows titles only when nothing copied the redraw. The frame that shows a
+   title is therefore never what wakes the share.
+
+So titles come back about 2 seconds after a share that kept moving, and up to
+half a minute after one that stood still. A screenshot hides them for about 2
+seconds. The bar and the probe only run while something is copying, so this
+costs nothing otherwise.
+
+`screencastv2` adds the target, which for a window is its title and can
+change between its start and its stop, so it is ignored. Lines are read as
+bytes: Hyprland cuts them at 1024 bytes, inside a character or not.
+
+The daemon outlives the compositor and can start before its environment names
+one, so it looks for a socket that accepts: this session's signature first,
+then every directory in `$XDG_RUNTIME_DIR/hypr`, newest first. When the socket
+closes it looks again, and with none it sleeps in inotify until a directory
+appears. `share_watch` in the snapshot says whether a socket is open;
+`tannoy doctor` reports that and not its own environment.
+
+While a share runs its Hyprland's name is in `$XDG_RUNTIME_DIR/tannoy/share`,
+so a daemon that starts in the middle of it (`tannoy restart`, an upgrade, a
+crash) hides from its first snapshot, until a stop arrives or at most 30
+minutes (2 minutes after a start, which is most likely that share again).
+
+What this cannot do: Hyprland reports a share once the client is already
+copying, so its first frames can show the title; a share that began before
+the first daemon of the session is not known until its next start; a probe
+cannot be seen while a fullscreen window covers the bar; and other compositors
+report nothing. Hyprland's own `no_screen_share` layer rule on the `waybar` and
+`tannoy` namespaces keeps both out of every capture, and is what to use when
+it must never happen.
 
 ## Cover art
 
@@ -292,15 +370,26 @@ The active track's `mpris:artUrl` is cached into `$XDG_CACHE_HOME/tannoy/art/`
 on a helper thread:
 
 - `file://` (Chrome writes a temporary file per cover; local players point at
-  the album folder): copied. The cache key covers the URL, size and
-  modification time. A file that is not readable yet gets three more tries
-  300 ms apart.
+  the album folder): copied, under a name made from its contents. Chrome
+  writing the same picture to a new file gives the same path, so nothing
+  redraws; a player writing a new picture over the same file gives a new one.
+  Only a regular file is opened (never a FIFO or a device). A file that is not
+  readable yet gets three more tries 300 ms apart.
 - `https://` and `http://` (Spotify's `i.scdn.co`): downloaded with ureq and
-  rustls, `art.timeout` seconds, at most 10 MB.
+  rustls, `art.timeout` seconds, at most 5 redirects, named after the URL. A
+  redirect from the internet to this machine or its network is refused; a
+  cover that is on the network in the first place (a media server) is not.
 
-Only PNG, JPEG, WebP, GIF and BMP are kept (by their first bytes), named
-`<fnv64 of the key>.<ext>`. The newest 200 files stay; older ones are pruned
-after each fetch.
+A cover is wanted again when the URL, the track id or the title changes. The
+old one stays up until the fetch ends when the URL or the track is the same,
+and goes at once otherwise. Nothing under the daemon's lock touches the
+player's file, which may be on a mount that hangs; at most 4 fetches run at
+once.
+
+Only PNG, JPEG, WebP, GIF and BMP are kept (by their first bytes), of at most
+10 MB, 8192 pixels a side and 25 megapixels by their own header: gdk-pixbuf,
+which waybar draws with, aborts on a huge one. The newest 200 files stay, at
+most 100 MB; older ones are pruned after each fetch.
 
 `tannoy art` asks the daemon (400 ms deadline, never starts it, since waybar
 runs it on its main thread) and prints the cover's path, or with no cover
@@ -333,7 +422,10 @@ buttons to a non-consuming event, which reports presses elsewhere, and closing
 gives up the keyboard and the pointer before the close animation. A press on
 the bar icon closes the drawer, and the toggle the bar then sends for that
 press is dropped. Without Hyprland's Lua config (0.55) the surface takes the
-pointer everywhere: a click on its own monitor closes it and is spent.
+pointer everywhere: a click on its own monitor closes it and is spent. The
+same with a touch screen attached, since Hyprland reports mouse presses only.
+The binds are Hyprland's and outlive the process, so a drawer that is told to
+quit removes them before it exits.
 
 Sway and niri do not tell a client where the cursor is, or where layer
 surfaces are, so there the anchor is coarser (`bar_anchor::anchor` picks the
@@ -373,7 +465,9 @@ The drawer, not the daemon, runs `wpctl inspect @DEFAULT_AUDIO_SINK@` and
 and shows `node.description` (else `node.nick`, else `node.name`), the
 volume and a Bluetooth glyph when `device.api` is `bluez5`. The Change
 button closes the drawer (the switcher usually needs the keyboard), runs
-`output.command` with `sh -c`, and reads the device again when it exits.
+`output.command` with `sh -c`, and reads the device again when it exits. The
+button is there when the command's program is (a bare name is taken on trust;
+the default names a script of one waybar setup).
 
 ## Protocol
 
@@ -403,8 +497,15 @@ request. Shapes follow Roundhouse's and Switchyard's.
 {"cmd":"quit"}
 ```
 
+`toggle` and `show` may carry `session` (`wayland_display`, `hyprland`,
+`sway`, `niri`), the desktop session of the click: a drawer is started in that
+one, not in the one the daemon started in. `subscribe` may carry the
+subscriber's `version`.
+
 Replies are `{"ok":true}` with optional `snapshot`, `version`, `art`,
-`error` or `stale` (in a `ping` reply, see Upgrades). The drawer shows the
+`error`, or `stale` and `board` (the drawer's version) in a `ping` reply (see
+Upgrades). A client waits 12 seconds for one: the daemon may spend 3 on its
+first scan, 3 on reading a position and 3 on the command. The drawer shows the
 `error` of a command the user gave in its notice line for 4 seconds, over a
 config problem, which comes back after. Commands wait up to 3 seconds for the daemon's first scan of the
 bus, so a media key that starts the daemon still reaches a player.
@@ -415,7 +516,9 @@ every change, plus `{"event":"show",...}`, `{"event":"toggle",...}`,
 formatted, only when they change. Each subscriber has its own writer
 thread and a queue of 64 lines, so a reader that stops reading never holds
 up the daemon or the other subscribers; one that falls that far behind is
-dropped (a bar reconnects). When a toggle arrives and no drawer is
+dropped (a bar reconnects). The daemon reads each subscriber's end too, so one
+that goes away is dropped at once, and with the last drawer goes the reading
+of positions. When a toggle arrives and no drawer is
 subscribed, the daemon starts `tannoy-board` (next to `tannoy`, else on
 `PATH`) and holds the show until it subscribes.
 
@@ -423,7 +526,8 @@ The snapshot (`tannoy status --json`) is `version`, `now`, `players` (each
 with `bus`, `key`, `name`, `desktop_entry`, `status`, `track`, `position`,
 `shuffle` and `loop_status` (null when the player has neither),
 `position_at`, `rate`, the `can_*` flags and `last_playing`), `active`,
-`picked`, `dnd`, `hidden`, `sharing`, `art` and `config_error`. Positions and lengths
+`picked`, `dnd`, `hidden`, `sharing`, `share_watch`, `art` and
+`config_error`. Positions and lengths
 are microseconds, times are Unix seconds.
 
 ## Config keys
@@ -456,10 +560,12 @@ are microseconds, times are Unix seconds.
 | `theme.accent` | none | Overrides the accent color |
 | `theme.font` | none | Overrides the font family |
 
-Unknown keys are errors: the defaults are used and the drawer and
-`tannoy doctor` say what is wrong. The daemon rereads the config when
+Unknown keys are errors, and so is a file that cannot be read: the drawer and
+`tannoy doctor` say what is wrong, and the last config that parsed stays in
+use (at the start, the defaults). The daemon rereads the config when
 inotify reports a change in its directory (the directory, not the file, so
-an editor that saves by renaming a new file over the old one is seen), and
+an editor that saves by renaming a new file over the old one is seen; for a
+symbolic link, the target's directory too), and
 applies it only if it parses to something different. If the directory does
 not exist yet, the daemon waits for it to be created.
 
@@ -472,3 +578,7 @@ not exist yet, the daemon waits for it to be created.
 | <kbd>→</kbd>, <kbd>l</kbd> | Forward 5 seconds |
 | <kbd>n</kbd>, <kbd>p</kbd> | Next, previous |
 | <kbd>Esc</kbd> | Close |
+
+These come before whatever has the focus, so the arrows always seek 5 seconds
+and Space always plays or pauses; <kbd>Tab</kbd> and <kbd>Enter</kbd> reach
+the buttons.

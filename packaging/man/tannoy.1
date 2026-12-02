@@ -1,4 +1,4 @@
-.TH TANNOY 1 "2026-11-11" "tannoy" "User Commands"
+.TH TANNOY 1 "2026-12-02" "tannoy" "User Commands"
 .SH NAME
 tannoy \- now playing for waybar, with cover art and a drawer
 .SH SYNOPSIS
@@ -14,7 +14,9 @@ Clicking the module opens a drawer
 .RB ( tannoy\-board )
 with the cover, a scrub bar, the controls and the players.
 While do not disturb is on (swaync, dunst or mako) or the screen is shared
-(Hyprland), titles and covers stay off the screen.
+(Hyprland), titles and covers stay off the screen; they come back once nobody
+copies the bar, about two seconds after the share ends, or up to half a minute
+after one that stood still.
 .PP
 One binary is the daemon, the waybar module and the command line.
 Commands start the daemon when it is not running, except
@@ -85,10 +87,12 @@ Answers within 400 ms and never starts the daemon.
 What is playing, on which players; with
 .BR \-\-json ,
 the daemon's snapshot.
+While titles are hidden neither has any track.
 .TP
 .B doctor
-Check the session bus, the notification daemon, screen sharing, waybar,
-the art signal and the drawer.
+Check the session bus, the notification daemon, that the daemon watches for
+screen shares, that the command, the daemon and the drawer are the same
+build, waybar, the art signal and the drawer.
 .TP
 .B daemon
 Run the daemon in the foreground.
@@ -102,7 +106,7 @@ Print the version or the usage.
 .TP
 .I ~/.config/tannoy/config.toml
 The config; every key is optional.
-A typo falls back to the defaults and the drawer and
+A typo leaves the last good one in use and the drawer and
 .B doctor
 say what is wrong.
 .TP
@@ -122,7 +126,7 @@ past 1 MB.
 Cached covers.
 .TP
 .I $XDG_RUNTIME_DIR/tannoy/
-The daemon's socket and lock.
+The daemon's socket and lock, and the screen share now running.
 .SH ENVIRONMENT
 .TP
 .BR TANNOY_CONFIG_DIR ", " TANNOY_STATE_DIR ", " TANNOY_CACHE_DIR ", " TANNOY_RUNTIME_DIR

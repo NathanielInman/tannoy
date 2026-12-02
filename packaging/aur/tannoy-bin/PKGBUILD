@@ -11,7 +11,7 @@ depends=('gtk4' 'gtk4-layer-shell' 'glib2' 'gcc-libs' 'glibc')
 optdepends=(
   'waybar: the bar the modules are made for'
   'hyprland: open the drawer from the clicked icon and hide titles while sharing the screen'
-  'swaync: hide titles while do not disturb is on'
+  'swaync: hide titles while do not disturb is on (or dunst, or mako)'
   'wireplumber: show the output device in the drawer (wpctl)'
 )
 provides=('tannoy')

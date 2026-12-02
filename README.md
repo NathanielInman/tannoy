@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://github.com/NathanielInman/tannoy/actions/workflows/ci.yml"><img src="https://github.com/NathanielInman/tannoy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/NathanielInman/tannoy/releases/latest"><img src="https://img.shields.io/github/v/release/NathanielInman/tannoy?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
+  <img src="https://img.shields.io/badge/status-early%20(0.2)-ebcb8b" alt="Early, version 0.2">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -54,7 +54,8 @@ script is what Tannoy replaces.
   or mako), the bar
   shows a dim music glyph instead of the title, the cover goes away, and the
   drawer says why. Under Hyprland a screen share does the same on its own,
-  so you don't have to remember do not disturb before you share.
+  so you don't have to remember do not disturb before you share
+  ([what it can't see](#screen-shares)).
 - **It opens from the icon you clicked.** The drawer springs out of the bar
   on whichever monitor you clicked, using the same anchoring code as
   Roundhouse and Switchyard, and it takes its font and colors from your
@@ -82,11 +83,11 @@ and brings the player's window forward, for players that offer it over MPRIS
 
 ## Install
 
-Tannoy is at 0.1. It runs on Linux with Wayland (see
-[Windows and macOS](#windows-and-macos) for the rest). Under Hyprland the drawer
+Tannoy is at 0.2. It runs on Linux with Wayland (Windows and macOS are
+[experiments](#windows-and-macos)). Under Hyprland the drawer
 opens at the icon you clicked; under sway and niri it opens on the monitor
 you clicked, at the end of the bar that holds the module (left, center or
-right in waybar's config). Packages come later; for now grab a tarball from the
+right in waybar's config). It is not on the AUR yet; grab a tarball from the
 [releases](https://github.com/NathanielInman/tannoy/releases) (each one also
 carries the man page, shell completions, the systemd user unit and example
 configs in `examples/`) or build from source:
@@ -109,8 +110,8 @@ at once. (Coming from 0.1, stop the old daemon once with
 `pkill -f 'tannoy daemon'`.)
 
 To have the daemon start with your session instead of the first time waybar
-runs `tannoy bar` (optional), enable the user unit. The packages install it;
-for a `~/.local/bin` install, copy
+runs `tannoy bar` (optional), enable the user unit. For a `~/.local/bin`
+install, copy
 [`packaging/systemd/tannoy.service`](packaging/systemd/tannoy.service) to
 `~/.config/systemd/user/` and point `ExecStart` at `%h/.local/bin/tannoy`.
 
@@ -129,37 +130,41 @@ Do not disturb comes from whichever notification daemon runs:
 [mako](https://github.com/emersion/mako) (a `do-not-disturb` mode, or the
 one `dnd.mako_mode` names). With none of them, do not disturb counts as off.
 
-### Windows and macOS
+To remove it: `systemctl --user disable --now tannoy.service` if you enabled
+it, `pkill -f 'tannoy daemon'`, then delete `tannoy` and `tannoy-board` from
+`~/.local/bin`, the modules from waybar's config, and
+`~/.config/tannoy`, `~/.cache/tannoy` and `~/.local/state/tannoy`.
 
-The daemon and the CLI build and run on Windows and macOS too, with a
-native source for players in place of MPRIS. The bar module and the drawer
-are Linux pieces (waybar and a Wayland layer-shell window) and are not
-there yet, so on those systems Tannoy is `tannoy status` and the media
-commands (`play-pause`, `next`, `seek`, `pick` and the rest), with the
-daemon starting on the first one.
+### Screen shares
 
-| | Windows | macOS |
-|---|---|---|
-| Players | every app in the system media controls (Spotify, Chrome, Edge, Firefox, Media Player, VLC) | Music and Spotify |
-| Cover | yes | yes |
-| Controls and position | yes; no raise | yes, through AppleScript |
-| Do not disturb, screen shares | not yet: titles always show | not yet: titles always show |
-| Bar and drawer | not yet | not yet |
-| Config changes | apply after `tannoy restart` | apply after `tannoy restart` |
+Hyprland says when something copies the screen, and Tannoy hides the title and
+cover while anything does. After a share ends they come back in about two
+seconds, or in up to half a minute if the shared screen was standing still:
+Hyprland calls a still share stopped, so Tannoy checks that nobody is copying
+the bar before it shows the title again. A screenshot hides them for two
+seconds too.
 
-macOS stopped letting other programs read its Now Playing in 15.4, so
-Tannoy cannot see a browser tab or other players there. Music and Spotify
-announce every change themselves, and the first control asks for
-permission to control them (System Settings, Privacy & Security,
-Automation). `tannoy doctor` says what each system has.
+It is best effort. Hyprland speaks up once the copying has started, so the
+first frames of a share can show the title, and sway and niri say nothing at
+all (do not disturb works everywhere). If a title must never be captured,
+tell Hyprland to keep the bar and the drawer out of every capture:
 
-```sh
-cargo build --release
-target/release/tannoy status
+```lua
+hl.layer_rule({
+  name            = "bar-private",
+  match           = { namespace = "^(waybar|tannoy)$" },
+  no_screen_share = true,
+})
 ```
 
-Both are built and tested in CI. Neither has been tried on a real Windows
-or Mac desktop yet.
+### Windows and macOS
+
+Experimental, and frozen: the daemon and the CLI build there and CI tests
+them, but neither has been run on a real Windows or Mac desktop, and there is
+no bar or drawer. Windows sees every app in the system media controls; macOS
+sees only Music and Spotify, since 15.4 keeps Now Playing from other programs.
+Do not disturb and screen shares are not seen, so titles always show.
+[docs/design.md](docs/design.md#platforms) has the details.
 
 ## Put it in your bar
 
@@ -242,13 +247,13 @@ hl.bind("XF86AudioPrev", hl.dsp.exec_cmd("~/.local/bin/tannoy previous"))
 | `tannoy pick spotify`, `pick auto` | Pick by name, key or prefix; `auto` follows whichever started playing last |
 | `tannoy toggle`, `show`, `hide` | The drawer, from the clicked icon (`--center` to center it) |
 | `tannoy bar`, `tannoy art` | The two waybar modules |
-| `tannoy status [--json]` | What is playing, on which players |
-| `tannoy doctor` | Checks D-Bus, the notification daemon, screen shares, waybar, the art signal and the drawer |
+| `tannoy status [--json]` | What is playing, on which players (no titles while they are hidden) |
+| `tannoy doctor` | Checks D-Bus, the notification daemon, that the daemon is watching for screen shares, that the daemon and drawer are this build, waybar, the art signal and the drawer |
 | `tannoy restart` | Restarts the daemon and the drawer |
 
 `man tannoy` has the details. Shell completions for bash, zsh and fish (which
 complete `pick` with the running players) are in
-[`packaging/completions`](packaging/completions); the packages install them.
+[`packaging/completions`](packaging/completions) and in each release.
 
 ## Config
 
@@ -295,8 +300,9 @@ from = "waybar"        # or "none" for the built-in theme
 # font = "JetBrains Mono"
 ```
 
-A typo in the config falls back to the defaults and the drawer says what is
-wrong at the top. `~/.config/tannoy/style.css` overrides any part of the
+A typo in the config leaves the last good one in use (the defaults, when there
+was none) and the drawer says what is wrong at the top. The default
+`output.command` is a script of mine: without it the button does not show. `~/.config/tannoy/style.css` overrides any part of the
 look; redefining one of the `@define-color tn_*` tokens in
 [style.css](crates/tannoy-board/src/style.css) recolors everything that uses
 it.
@@ -312,8 +318,8 @@ JSON, so one could hand another a click. None of them needs the others.
 
 ## Cost
 
-The daemon holds one D-Bus connection and sleeps until a player or the
-notification daemon sends a signal. It starts no processes to sample anything. Cover downloads
+The daemon holds one D-Bus connection and sleeps until a player, the
+notification daemon or Hyprland sends a signal. It starts no processes to sample anything. Cover downloads
 run on a helper thread with a timeout and never hold up the bar. With the
 drawer open it adds one `Position` read a second.
 
@@ -321,7 +327,7 @@ drawer open it adds one `Position` read a second.
 
 ```sh
 cargo test --workspace
-tools/e2e.sh   # the daemon, bar and CLI against fake players on a private bus
+tools/e2e.sh   # the daemon, bar and CLI against a fake desktop on a private bus
 # A dev daemon that leaves an installed one alone:
 export TANNOY_RUNTIME_DIR=/tmp/tn-dev/run TANNOY_STATE_DIR=/tmp/tn-dev/state \
        TANNOY_CACHE_DIR=/tmp/tn-dev/cache TANNOY_CONFIG_DIR=/tmp/tn-dev/config
