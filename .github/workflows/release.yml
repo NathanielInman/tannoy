@@ -5,13 +5,41 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The tag names the version the binaries report, and what it tags works.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
+    steps:
+      - uses: actions/checkout@v5
+      - name: The tag is the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "error: tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Libraries
+        run: .github/scripts/gtk4-layer-shell.sh
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: End to end
+        run: |
+          cargo build --workspace --locked
+          sudo apt-get install -y --no-install-recommends dbus python3-gi gir1.2-glib-2.0 jq
+          PYTHON=/usr/bin/python3 tools/e2e.sh target/debug/tannoy
+
   build:
+    needs: check
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -50,6 +78,9 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-24.04
+    # Only this job writes, and it runs no third-party action.
+    permissions:
+      contents: write
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
