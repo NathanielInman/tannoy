@@ -16,7 +16,7 @@ use crate::daemon::{self, Shared};
 use crate::source::{Control, Source};
 use anyhow::{Result, anyhow};
 use std::collections::BTreeMap;
-use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tannoy_core::model::{Player, Status};
@@ -179,7 +179,18 @@ impl Worker {
             Ok(m) => self.manager = Some(m),
             Err(e) => eprintln!("tannoy: the system media controls are not available: {e:#}"),
         }
-        for msg in rx {
+        loop {
+            let msg = if self.manager.is_some() {
+                rx.recv().ok()
+            } else {
+                // Nothing can report changes yet: look again now and then.
+                match rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(m) => Some(m),
+                    Err(RecvTimeoutError::Timeout) => Some(Msg::Sync(None)),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }
+            };
+            let Some(msg) = msg else { return };
             match msg {
                 Msg::Sync(done) => {
                     if let Err(e) = self.sync() {
@@ -208,6 +219,10 @@ impl Worker {
     /// Matches the manager's sessions to the ones known, watches the new
     /// ones, forgets the gone ones, and reads them all.
     fn sync(&mut self) -> Result<()> {
+        if self.manager.is_none() {
+            // It was not there when the daemon started.
+            self.manager = Some(self.connect()?);
+        }
         let Some(m) = &self.manager else {
             return Ok(());
         };
@@ -226,7 +241,14 @@ impl Worker {
             if known.values().any(|k| *k == s) {
                 continue;
             }
-            let aumid = s.SourceAppUserModelId()?.to_string_lossy();
+            // One session that cannot be read must not cost the others.
+            let aumid = match s.SourceAppUserModelId() {
+                Ok(a) => a.to_string_lossy(),
+                Err(e) => {
+                    eprintln!("tannoy: a media session without a name: {e:#}");
+                    continue;
+                }
+            };
             let id = (1..)
                 .map(|n| {
                     if n == 1 {
@@ -237,7 +259,10 @@ impl Worker {
                 })
                 .find(|id| !known.contains_key(id))
                 .unwrap_or_default();
-            self.listen(&s, &id)?;
+            if let Err(e) = self.listen(&s, &id) {
+                eprintln!("tannoy: listening to {id}: {e:#}");
+                continue;
+            }
             known.insert(id.clone(), s);
             added.push(id);
         }
