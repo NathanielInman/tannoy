@@ -44,6 +44,13 @@ pub struct Track {
 /// Longer than this with no album reads as a podcast or an episode.
 pub const PODCAST_LENGTH_US: u64 = 20 * 60 * 1_000_000;
 
+/// A length from here on means a live stream: some players send the largest
+/// number they have.
+pub const MAX_LENGTH_US: u64 = 7 * 24 * 3600 * 1_000_000;
+/// Longest URL and most artists or genres kept.
+const MAX_URL: usize = 4096;
+const MAX_LIST: usize = 32;
+
 impl Track {
     pub fn artist(&self) -> String {
         let list = if self.artists.iter().any(|a| !a.trim().is_empty()) {
@@ -56,6 +63,26 @@ impl Track {
             .filter(|a| !a.is_empty())
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// Makes what a player sent safe to show, whatever it sent.
+    pub fn clean(&mut self) {
+        use crate::text::clean;
+        let list = |v: &mut Vec<String>| {
+            v.truncate(MAX_LIST);
+            for s in v.iter_mut() {
+                *s = clean(s);
+            }
+        };
+        self.title = clean(&self.title);
+        self.album = clean(&self.album);
+        list(&mut self.artists);
+        list(&mut self.album_artists);
+        list(&mut self.genres);
+        self.length = self.length.filter(|l| (1..MAX_LENGTH_US).contains(l));
+        let url = |u: &String| u.len() <= MAX_URL;
+        self.art_url = self.art_url.take().filter(url);
+        self.url = self.url.take().filter(url);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -111,7 +138,8 @@ pub struct Player {
     pub shuffle: Option<bool>,
     /// `LoopStatus` (`None`, `Track` or `Playlist`), when the player has it.
     pub loop_status: Option<String>,
-    /// Unix seconds when this player was last seen playing (0: never).
+    /// Unix seconds when this player last started or stopped playing (0:
+    /// never).
     pub last_playing: f64,
 }
 
@@ -139,6 +167,15 @@ impl Player {
             Some("Track") => "None",
             _ => "Playlist",
         }
+    }
+
+    /// Makes what the player sent safe to show.
+    pub fn clean(&mut self) {
+        self.name = crate::text::clean(&self.name);
+        if self.name.is_empty() {
+            self.name = self.key.clone();
+        }
+        self.track.clean();
     }
 
     /// The position now, extrapolated from the last reading while playing.
@@ -185,6 +222,19 @@ impl Snapshot {
         self.players.iter().find(|p| p.bus == bus)
     }
 
+    /// Without what `hidden` keeps off the screen: every player's track (its
+    /// length stays) and the cover.
+    pub fn redacted(mut self) -> Snapshot {
+        for p in &mut self.players {
+            p.track = Track {
+                length: p.track.length,
+                ..Track::default()
+            };
+        }
+        self.art = None;
+        self
+    }
+
     /// Why titles are hidden, to finish "hidden while ...".
     pub fn hidden_reason(&self, cfg: &crate::config::Config) -> &'static str {
         if self.sharing && cfg.dnd.screen_share {
@@ -228,6 +278,47 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(t.artist(), "Daft Punk");
+    }
+
+    #[test]
+    fn redacting_leaves_no_track() {
+        let mut p = Player::new("org.mpris.MediaPlayer2.spotify");
+        p.track = Track {
+            id: "/com/spotify/track/x".into(),
+            title: "SECRET".into(),
+            artists: vec!["SECRET".into()],
+            album: "SECRET".into(),
+            album_artists: vec!["SECRET".into()],
+            genres: vec!["SECRET".into()],
+            length: Some(5),
+            art_url: Some("https://x/SECRET".into()),
+            url: Some("https://x/SECRET".into()),
+        };
+        let s = Snapshot {
+            players: vec![p],
+            art: Some("/c/art/SECRET.png".into()),
+            ..Default::default()
+        }
+        .redacted();
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("SECRET") && !json.contains("/com/spotify"));
+        assert_eq!(s.players[0].track.length, Some(5));
+    }
+
+    #[test]
+    fn a_live_stream_has_no_length() {
+        let mut t = Track {
+            length: Some(i64::MAX as u64),
+            artists: vec!["x".into(); 100],
+            art_url: Some("y".repeat(MAX_URL + 1)),
+            ..Default::default()
+        };
+        t.clean();
+        assert_eq!(
+            (t.length, t.artists.len(), t.art_url),
+            (None, MAX_LIST, None)
+        );
+        assert!(!Track::default().is_podcast());
     }
 
     #[test]

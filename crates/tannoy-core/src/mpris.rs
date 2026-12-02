@@ -128,7 +128,7 @@ pub fn parse_metadata(m: &Props) -> Track {
             .to_string()
     };
     let list = |k: &str| m.get(k).map(MValue::as_strs).unwrap_or_default();
-    Track {
+    let mut t = Track {
         id: s("mpris:trackid"),
         title: s("xesam:title"),
         artists: list("xesam:artist"),
@@ -140,9 +140,13 @@ pub fn parse_metadata(m: &Props) -> Track {
             .and_then(MValue::as_i64)
             .filter(|l| *l > 0)
             .map(|l| l as u64),
-        art_url: non_empty(m.get("mpris:artUrl")),
+        // A URL Tannoy cannot fetch (`data:`, often the whole image) is no
+        // art, and is not carried around.
+        art_url: non_empty(m.get("mpris:artUrl")).filter(|u| crate::art::source(u).is_some()),
         url: non_empty(m.get("xesam:url")),
-    }
+    };
+    t.clean();
+    t
 }
 
 /// What a property change touched, so the daemon knows what to redo.
@@ -155,7 +159,7 @@ pub struct Changed {
 
 /// Applies `org.mpris.MediaPlayer2.Player` properties (a `GetAll` reply or
 /// a `PropertiesChanged` body) to a player. `now` stamps the position and
-/// the last time the player was seen playing.
+/// when the player started or stopped playing.
 pub fn apply_player(p: &mut Player, props: &Props, now: f64) -> Changed {
     let mut changed = Changed::default();
     if let Some(st) = props.get("PlaybackStatus").and_then(MValue::as_str) {
@@ -164,11 +168,14 @@ pub fn apply_player(p: &mut Player, props: &Props, now: f64) -> Changed {
             // Keep the extrapolated position across a pause or a resume.
             p.position = p.position_now(now);
             p.position_at = now;
+            // Both ends of playing count: two players that play are ranked
+            // by which started last, two that stopped by which stopped last.
+            // A player that repeats `Playing` with each track did neither.
+            if st == Status::Playing || p.status == Status::Playing {
+                p.last_playing = now;
+            }
             p.status = st;
             changed.status = true;
-        }
-        if st == Status::Playing {
-            p.last_playing = now;
         }
     }
     if let Some(MValue::Dict(m)) = props.get("Metadata") {
@@ -183,13 +190,20 @@ pub fn apply_player(p: &mut Player, props: &Props, now: f64) -> Changed {
             changed.track = true;
         }
     }
+    if let Some(r) = props.get("Rate").and_then(MValue::as_f64)
+        && r.is_finite()
+        && r > 0.0
+        && r != p.rate
+    {
+        // What played so far played at the old rate.
+        p.position = p.position_now(now);
+        p.position_at = now;
+        p.rate = r;
+    }
     if let Some(pos) = props.get("Position").and_then(MValue::as_i64) {
         p.position = pos.max(0) as u64;
         p.position_at = now;
         changed.position = true;
-    }
-    if let Some(r) = props.get("Rate").and_then(MValue::as_f64) {
-        p.rate = r;
     }
     if let Some(b) = props.get("Shuffle").and_then(MValue::as_bool) {
         p.shuffle = Some(b);
@@ -226,6 +240,7 @@ pub fn loop_status(s: &str) -> Option<&'static str> {
 pub fn apply_root(p: &mut Player, props: &Props) {
     if let Some(id) = non_empty(props.get("Identity")) {
         p.name = id;
+        p.clean();
     }
     if let Some(e) = non_empty(props.get("DesktopEntry")) {
         p.desktop_entry = Some(e);
@@ -397,7 +412,56 @@ mod tests {
         // The position carried on while it played, then stopped.
         assert_eq!(p.position, 1_234_000_000 + 2_000_000);
         assert_eq!(p.track.artist(), "Neil deGrasse Tyson");
+        // It stopped playing at 12.
+        assert_eq!(p.last_playing, 12.0);
+    }
+
+    #[test]
+    fn a_repeated_playing_is_not_a_new_start() {
+        let mut p = Player::new("org.mpris.MediaPlayer2.spotify");
+        let mut ch = Props::new();
+        ch.insert("PlaybackStatus".into(), MValue::Str("Playing".into()));
+        apply_player(&mut p, &ch, 10.0);
+        apply_player(&mut p, &ch, 50.0);
         assert_eq!(p.last_playing, 10.0);
+    }
+
+    #[test]
+    fn a_rate_change_keeps_what_played_before_it() {
+        let mut p = Player::new("org.mpris.MediaPlayer2.mpv");
+        let mut ch = Props::new();
+        ch.insert("PlaybackStatus".into(), MValue::Str("Playing".into()));
+        ch.insert("Position".into(), MValue::Int(0));
+        apply_player(&mut p, &ch, 10.0);
+        let mut rate = Props::new();
+        rate.insert("Rate".into(), MValue::Float(10.0));
+        apply_player(&mut p, &rate, 14.0);
+        assert_eq!(p.position_now(14.0), 4_000_000);
+        assert_eq!(p.position_now(15.0), 14_000_000);
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            rate.insert("Rate".into(), MValue::Float(bad));
+            apply_player(&mut p, &rate, 15.0);
+            assert_eq!(p.rate, 10.0);
+        }
+    }
+
+    #[test]
+    fn hostile_metadata() {
+        let mut m = Props::new();
+        m.insert("xesam:title".into(), MValue::Str("a\nb\u{1b}[2J".into()));
+        m.insert("mpris:length".into(), MValue::Int(i64::MAX));
+        m.insert(
+            "mpris:artUrl".into(),
+            MValue::Str("data:image/png;base64,AAAA".into()),
+        );
+        let t = parse_metadata(&m);
+        assert_eq!(t.title, "a b [2J");
+        assert_eq!((t.length, t.art_url), (None, None));
+        let mut p = Player::new("org.mpris.MediaPlayer2.x");
+        let mut root = Props::new();
+        root.insert("Identity".into(), MValue::Str("Na\nme".into()));
+        apply_root(&mut p, &root);
+        assert_eq!(p.name, "Na me");
     }
 
     #[test]

@@ -40,6 +40,44 @@ pub fn ellipsize(text: &str, max: usize) -> String {
     format!("{cut}\u{2026}")
 }
 
+/// Longest text kept from a player. Nothing shows more.
+pub const MAX_TEXT: usize = 500;
+
+/// Text from a player (a title, an artist, a name), safe to show: control
+/// characters and line breaks become spaces, so a title cannot forge lines,
+/// push the drawer's controls off the screen or send escape sequences to a
+/// terminal; characters that reorder the text around them are dropped; and
+/// it is cut at [`MAX_TEXT`] characters.
+pub fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(4 * MAX_TEXT));
+    let mut space = false;
+    for c in s.chars() {
+        match c {
+            // Bidirectional embeddings, overrides and isolates.
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => continue,
+            c if c.is_control() || c.is_whitespace() => space = !out.is_empty(),
+            c => {
+                if std::mem::take(&mut space) {
+                    out.push(' ');
+                }
+                out.push(c);
+            }
+        }
+    }
+    match out.char_indices().nth(MAX_TEXT) {
+        Some((i, _)) => out[..i].trim_end().to_string(),
+        None => out,
+    }
+}
+
+/// Shortens a URL for a log line.
+pub fn short(s: &str) -> String {
+    match s.char_indices().nth(200) {
+        Some((i, _)) => format!("{}\u{2026}", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
 /// Escapes text for Pango markup (waybar renders module text and tooltips
 /// as markup).
 pub fn escape(s: &str) -> String {
@@ -116,6 +154,19 @@ mod tests {
         assert_eq!(clock(187_000_000), "3:07");
         assert_eq!(clock(4_669_981_000), "1:17:49");
         assert_eq!(clock(0), "0:00");
+    }
+
+    #[test]
+    fn player_text_is_cleaned() {
+        assert_eq!(clean("  Get\tLucky \r\n live "), "Get Lucky live");
+        assert_eq!(clean("a\u{1b}]52;c;aGk=\u{7}b"), "a ]52;c;aGk= b");
+        assert_eq!(clean("x\u{2028}y\u{0}z"), "x y z");
+        assert_eq!(clean("\u{202e}evil\u{2066}"), "evil");
+        assert_eq!(clean("caf\u{e9} \u{1f3b5}"), "caf\u{e9} \u{1f3b5}");
+        assert_eq!(clean(&"\u{e9}".repeat(9000)).chars().count(), MAX_TEXT);
+        assert_eq!(clean("\n\n"), "");
+        assert_eq!(short("ab"), "ab");
+        assert_eq!(short(&"x".repeat(900)).chars().count(), 201);
     }
 
     #[test]
