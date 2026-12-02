@@ -6,9 +6,10 @@ use crate::anim::{Motion, Spring};
 use crate::cover::Cover;
 use crate::stage::Stage;
 use bar_anchor::Anchor;
+use bar_anchor::outside::Outside;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use gtk4_layer_shell::{Edge as LsEdge, KeyboardMode, Layer, LayerShell};
+use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -147,6 +148,8 @@ type Action = Box<dyn Fn(&Rc<Drawer>)>;
 
 pub struct Drawer {
     window: gtk::ApplicationWindow,
+    /// Closes the drawer on an outside press, which still lands.
+    outside: Rc<Outside>,
     tx: async_channel::Sender<Msg>,
     stage: Stage,
     spring: Spring,
@@ -219,7 +222,6 @@ impl Drawer {
             window.set_anchor(e, true);
         }
         window.set_exclusive_zone(0);
-        window.set_keyboard_mode(KeyboardMode::Exclusive);
 
         // ---- header
         let lamp = label("\u{25cf}", &["lamp", "idle"]);
@@ -406,8 +408,10 @@ impl Drawer {
         );
         window.set_child(Some(&stage));
 
+        let outside = Outside::new(&window, "tannoy");
         let d = Rc::new(Drawer {
             window,
+            outside,
             tx,
             stage,
             spring,
@@ -482,8 +486,19 @@ impl Drawer {
                     d.hide();
                 }
             });
-            let s = self.spring.clone();
-            self.stage.connect_placed(move |(x, y)| s.set_origin(x, y));
+            let w = Rc::downgrade(self);
+            self.outside.connect(move || {
+                if let Some(d) = w.upgrade() {
+                    d.hide();
+                }
+            });
+            let w = Rc::downgrade(self);
+            self.stage.connect_placed(move |(x, y)| {
+                if let Some(d) = w.upgrade() {
+                    d.spring.set_origin(x, y);
+                    d.outside.placed(d.stage.rect());
+                }
+            });
         }
         let skip = |d: &Rc<Drawer>, sign: f64| {
             let secs = d.cfg.borrow().drawer.skip as f64;
@@ -561,7 +576,7 @@ impl Drawer {
             Msg::Event(Event::Toggle { anchor }) => {
                 if self.visible.get() {
                     self.hide();
-                } else {
+                } else if !self.outside.swallow_toggle() {
                     self.show(anchor);
                 }
             }
@@ -646,6 +661,7 @@ impl Drawer {
     }
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
+        self.outside.opened();
         if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone())
             && let Some(m) = find_monitor(&name)
         {
@@ -669,6 +685,7 @@ impl Drawer {
         if !self.visible.replace(false) {
             return;
         }
+        self.outside.closing();
         let w = Rc::downgrade(self);
         self.spring.play_out(move || {
             if let Some(d) = w.upgrade()

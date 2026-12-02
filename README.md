@@ -70,9 +70,10 @@ over 20 minutes with no album, which is what a podcast in a browser tab
 looks like). A chip per player: click one to pick it. The default output
 device with a button that runs your switcher. <kbd>Space</kbd> plays and
 pauses, <kbd>←</kbd>/<kbd>→</kbd> seek 5 seconds, <kbd>n</kbd>/<kbd>p</kbd>
-skip, and <kbd>Esc</kbd> or a click outside closes it. A control that cannot
-work (a player with no next track, or one that cannot seek) says why at the
-top of the drawer for a few seconds. A click on the cover closes the drawer
+skip, and <kbd>Esc</kbd> or a click outside closes it (on Hyprland the click
+still lands where you aimed it). A control that cannot work (a player with
+no next track, or one that cannot seek) says why at the top of the drawer
+for a few seconds. A click on the cover closes the drawer
 and brings the player's window forward, for players that offer it over MPRIS
 (Spotify, mpv and VLC do; Chrome does not).
 

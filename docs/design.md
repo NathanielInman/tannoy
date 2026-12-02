@@ -52,7 +52,7 @@ flowchart LR
 | [`bar-anchor`](https://github.com/NathanielInman/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `tannoy-core` | The model, MPRIS parsing, the player pick, the daemon's state (`state::Model`: events in, effects out), the bar line, config, cover art, the socket protocol, the waybar reader and the swaync, dunst, mako and wpctl parsers. No D-Bus, no UI. |
 | `tannoy` | The `tannoy` binary: daemon, CLI and waybar module. Owns the threads, the sockets and the platform's player source (`source.rs`: MPRIS over zbus on Linux, SMTC on Windows, Music and Spotify on macOS), and carries out the model's effects (fetch a cover, send a bar line, signal waybar). |
-| `tannoy-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `tannoy`, keyboard exclusive while open. |
+| `tannoy-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `tannoy`, holds the keyboard while open (`bar_anchor::outside`). |
 
 ## Paths
 
@@ -323,8 +323,17 @@ its monitor and the bar's layer surface (`bar.namespace`) while the cursor
 is still on the icon, and sends the `Anchor` with the request. The drawer
 covers the monitor with a transparent overlay surface, places the panel
 next to the bar centered on the click (`bar_anchor::place`), and scales it
-open from the click point. A click outside the panel closes it. Under
-another compositor, or with `--center`, it opens centered.
+open from the click point. Under another compositor, or with `--center`, it
+opens centered.
+
+A click anywhere outside the panel, on any monitor, closes the drawer and
+still lands where it was aimed (`bar_anchor::outside`). The surface takes the
+pointer on the panel only; while the drawer is open Hyprland binds the mouse
+buttons to a non-consuming event, which reports presses elsewhere, and closing
+gives up the keyboard and the pointer before the close animation. A press on
+the bar icon closes the drawer, and the toggle the bar then sends for that
+press is dropped. Without Hyprland's Lua config (0.55) the surface takes the
+pointer everywhere: a click on its own monitor closes it and is spent.
 
 Sway and niri do not tell a client where the cursor is, or where layer
 surfaces are, so there the anchor is coarser (`bar_anchor::anchor` picks the
