@@ -150,6 +150,22 @@ pub fn daemon_log() -> PathBuf {
     state_dir().join("daemon.log")
 }
 
+/// The share the daemon saw running, for the next one to take over.
+pub fn share_file() -> PathBuf {
+    runtime_dir().join("share")
+}
+
+/// Creates a directory only this user can look into.
+pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// A log past this size is rolled over to `<name>.1` when it is opened.
 pub const LOG_MAX: u64 = 1024 * 1024;
 
@@ -158,17 +174,21 @@ pub const LOG_MAX: u64 = 1024 * 1024;
 /// bound. Logs are opened each time the daemon or the drawer starts.
 pub fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        private_dir(dir)?;
     }
     if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX) {
         let mut old = path.as_os_str().to_owned();
         old.push(".1");
         std::fs::rename(path, old)?;
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    open.open(path)
 }
 
 /// Waybar's config directory.
