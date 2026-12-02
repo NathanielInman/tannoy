@@ -9,7 +9,9 @@
 //!    the first.
 //!
 //! The pick is stored by key (`chromium`, not `chromium.instance910`), so it
-//! survives the player restarting under a new instance number.
+//! survives the player restarting under a new instance number. Only when two
+//! players share a key is a pick of one of them stored with its instance;
+//! once that one is gone it counts for the key.
 
 use crate::model::{Player, Status};
 use std::cmp::Ordering;
@@ -56,16 +58,31 @@ fn better(a: &Player, b: &Player, prefer: &[String]) -> Ordering {
 pub fn choose(players: &[Player], picked: Option<&str>, prefer: &[String]) -> Option<usize> {
     let mut idx: Vec<usize> = (0..players.len()).collect();
     idx.sort_by(|a, b| better(&players[*a], &players[*b], prefer).then(a.cmp(b)));
-    if let Some(k) = picked
-        && let Some(i) = idx.iter().find(|i| matches_key(&players[**i], k))
-    {
-        return Some(*i);
+    if let Some(k) = picked {
+        let key = crate::mpris::player_key(k);
+        let found = idx
+            .iter()
+            .find(|i| crate::mpris::suffix(&players[**i].bus).eq_ignore_ascii_case(k))
+            .or_else(|| idx.iter().find(|i| matches_key(&players[**i], &key)));
+        if let Some(i) = found {
+            return Some(*i);
+        }
     }
     idx.first().copied()
 }
 
 fn matches_key(p: &Player, key: &str) -> bool {
     p.key.eq_ignore_ascii_case(key)
+}
+
+/// What a pick of `p` is stored as: its key, or its whole bus-name suffix
+/// when another player has the same key.
+pub fn pick_name(p: &Player, players: &[Player]) -> String {
+    if players.iter().filter(|o| o.key == p.key).count() > 1 {
+        crate::mpris::suffix(&p.bus).to_string()
+    } else {
+        p.key.clone()
+    }
 }
 
 /// Resolves what the user typed after `tannoy pick` to a player key:
@@ -76,12 +93,17 @@ pub fn resolve(players: &[Player], query: &str) -> Result<Option<String>, String
     if q.is_empty() || q == "auto" || q == "none" {
         return Ok(None);
     }
+    let suffix = crate::mpris::suffix(query.trim());
+    if let Some(p) = players
+        .iter()
+        .find(|p| crate::mpris::suffix(&p.bus).eq_ignore_ascii_case(suffix))
+    {
+        return Ok(Some(pick_name(p, players)));
+    }
     let q = crate::mpris::player_key(&q);
-    let exact = players.iter().find(|p| {
-        p.key == q
-            || crate::mpris::suffix(&p.bus).eq_ignore_ascii_case(&q)
-            || p.name.eq_ignore_ascii_case(&q)
-    });
+    let exact = players
+        .iter()
+        .find(|p| p.key == q || p.name.eq_ignore_ascii_case(&q));
     let found = exact.or_else(|| {
         players
             .iter()
@@ -180,6 +202,23 @@ mod tests {
         assert_eq!(choose(&ps, None, &["mpv".into()]), Some(2));
         // A pick beats a preference.
         assert_eq!(choose(&ps, Some("spotify"), &prefer), Some(1));
+    }
+
+    #[test]
+    fn one_of_two_instances_can_be_picked() {
+        let mut ps = players();
+        ps.push(player(
+            "org.mpris.MediaPlayer2.chromium.instance2",
+            Status::Paused,
+            1.0,
+        ));
+        let two = resolve(&ps, "chromium.instance2").unwrap();
+        assert_eq!(two.as_deref(), Some("chromium.instance2"));
+        assert_eq!(choose(&ps, two.as_deref(), &[]), Some(3));
+        assert_eq!(resolve(&ps, "chromium"), Ok(Some("chromium".into())));
+        // That instance is gone: its key stands in for it.
+        ps.pop();
+        assert_eq!(choose(&ps, two.as_deref(), &[]), Some(0));
     }
 
     #[test]
