@@ -9,15 +9,19 @@ for whatever you change.
   [bar-anchor](https://github.com/NathanielInman/bar-anchor) crate, pinned by tag in the root `Cargo.toml`.
   Change it there and move the tag; its `Anchor` JSON must stay
   identical across the apps.
-- `tannoy-core`: the model, MPRIS parsing (`mpris.rs`), the player pick
+- `tannoy-core`: the model, MPRIS parsing (`mpris.rs`), the SMTC and
+  macOS helpers (`smtc.rs`, `macos.rs`), the player pick
   (`pick.rs`), the daemon's state and its transitions (`state.rs`: what
   happened in, effects out), the bar line (`bar.rs`), config, cover art, the
   socket protocol, the waybar reader and the swaync, dunst, mako and wpctl
   parsers. No D-Bus, no UI.
-- `tannoy`: the daemon (`daemon.rs`: threads, sockets and D-Bus calls around
-  `state::Model`), the zbus glue (`dbus.rs`), the CLI and the waybar module
-  (one binary, `tannoy`). A new rule about what the daemon shows belongs in
-  `state.rs` with a test, not here.
+- `tannoy`: the daemon (`daemon.rs`: threads and sockets around
+  `state::Model`), the CLI and the waybar module (one binary, `tannoy`).
+  Players come through the `Source` trait (`source.rs`): MPRIS on Linux
+  (`mpris.rs`, zbus glue in `dbus.rs`), SMTC on Windows (`smtc.rs`), Music
+  and Spotify on macOS (`macos.rs`). Do not disturb, screen shares and the
+  waybar signal are Linux only (`desktop.rs`). A new rule about what the
+  daemon shows belongs in `state.rs` with a test, not here.
 - `tannoy-board`: the Linux GTK4 layer-shell drawer. `anim.rs` and
   `stage.rs` came from Roundhouse's board.
 

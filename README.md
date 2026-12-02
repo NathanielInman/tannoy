@@ -81,7 +81,8 @@ and brings the player's window forward, for players that offer it over MPRIS
 
 ## Install
 
-Tannoy is at 0.1. It runs on Linux with Wayland. Under Hyprland the drawer
+Tannoy is at 0.1. It runs on Linux with Wayland (see
+[Windows and macOS](#windows-and-macos) for the rest). Under Hyprland the drawer
 opens at the icon you clicked; under sway and niri it opens on the monitor
 you clicked, at the end of the bar that holds the module (left, center or
 right in waybar's config). Packages come later; for now grab a tarball from the
@@ -126,6 +127,38 @@ Do not disturb comes from whichever notification daemon runs:
 [dunst](https://dunst-project.org) (paused) or
 [mako](https://github.com/emersion/mako) (a `do-not-disturb` mode, or the
 one `dnd.mako_mode` names). With none of them, do not disturb counts as off.
+
+### Windows and macOS
+
+The daemon and the CLI build and run on Windows and macOS too, with a
+native source for players in place of MPRIS. The bar module and the drawer
+are Linux pieces (waybar and a Wayland layer-shell window) and are not
+there yet, so on those systems Tannoy is `tannoy status` and the media
+commands (`play-pause`, `next`, `seek`, `pick` and the rest), with the
+daemon starting on the first one.
+
+| | Windows | macOS |
+|---|---|---|
+| Players | every app in the system media controls (Spotify, Chrome, Edge, Firefox, Media Player, VLC) | Music and Spotify |
+| Cover | yes | yes |
+| Controls and position | yes; no raise | yes, through AppleScript |
+| Do not disturb, screen shares | not yet: titles always show | not yet: titles always show |
+| Bar and drawer | not yet | not yet |
+| Config changes | apply after `tannoy restart` | apply after `tannoy restart` |
+
+macOS stopped letting other programs read its Now Playing in 15.4, so
+Tannoy cannot see a browser tab or other players there. Music and Spotify
+announce every change themselves, and the first control asks for
+permission to control them (System Settings, Privacy & Security,
+Automation). `tannoy doctor` says what each system has.
+
+```sh
+cargo build --release
+target/release/tannoy status
+```
+
+Both are built and tested in CI. Neither has been tried on a real Windows
+or Mac desktop yet.
 
 ## Put it in your bar
 

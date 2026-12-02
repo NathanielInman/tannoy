@@ -51,7 +51,7 @@ flowchart LR
 |---|---|
 | [`bar-anchor`](https://github.com/NathanielInman/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `tannoy-core` | The model, MPRIS parsing, the player pick, the daemon's state (`state::Model`: events in, effects out), the bar line, config, cover art, the socket protocol, the waybar reader and the swaync, dunst, mako and wpctl parsers. No D-Bus, no UI. |
-| `tannoy` | The `tannoy` binary: daemon, CLI and waybar module. Owns the zbus connection, the threads and the sockets, and carries out the model's effects (fetch a cover, send a bar line, signal waybar). |
+| `tannoy` | The `tannoy` binary: daemon, CLI and waybar module. Owns the threads, the sockets and the platform's player source (`source.rs`: MPRIS over zbus on Linux, SMTC on Windows, Music and Spotify on macOS), and carries out the model's effects (fetch a cover, send a bar line, signal waybar). |
 | `tannoy-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `tannoy`, keyboard exclusive while open. |
 
 ## Paths
@@ -76,6 +76,47 @@ A `tannoy daemon` that finds the lock taken exits with status 75, not 1:
 `RestartPreventExitStatus=75` and `SuccessExitStatus=75`, so whichever
 daemon starts first (the unit, the bar, a media key) is the one, and the
 unit neither loops nor reports a failure when it is not.
+
+## Platforms
+
+Players reach the daemon through one trait, `Source` (`crates/tannoy/src/source.rs`):
+it starts the watchers, reads the players there are, reads a position on
+request and carries out a control (play/pause, next, previous, raise,
+shuffle, loop, go to a position). The daemon, the model, the pick, the
+bar line, the cover cache, the protocol and the CLI are the same
+everywhere.
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Players | every MPRIS player (`mpris.rs`) | every app in the system media transport controls (`smtc.rs`) | Music and Spotify (`macos.rs`) |
+| Changes from | D-Bus signals | SMTC events (sessions, media properties, playback info, timeline) | each app's distributed notification |
+| Controls | MPRIS methods | SMTC `Try...Async` calls | AppleScript |
+| Cover | `mpris:artUrl`, copied or downloaded | the session's thumbnail, cached under `smtc:<app, title, artist, album>` | Spotify's `artwork url` (downloaded); Music's artwork data, cached under `com.apple.Music:<persistent ID>` |
+| Raise | `Raise` where the player has it | no | AppleScript `activate` |
+| Socket | Unix socket, 0600 | localhost TCP port and a random token in `%LOCALAPPDATA%\tannoy\run\tannoy.port`; a client's first line is `AUTH <token>` | Unix socket, 0600 |
+| Lock | `flock` | the lock file opened with no sharing | `flock` |
+| Do not disturb, screen shares | swaync, dunst, mako; Hyprland | not yet | not yet |
+| Bar and drawer | waybar module, layer-shell drawer | not yet: `tannoy status` and the media commands | not yet: `tannoy status` and the media commands |
+| Config reload | inotify | `tannoy restart` | `tannoy restart` |
+
+Windows keeps its files under `%APPDATA%\tannoy` (config) and
+`%LOCALAPPDATA%\tannoy` (`state`, `cache`, `run`); macOS uses the XDG
+layout, like Linux, with the socket under `$TMPDIR`.
+
+macOS's own Now Playing (the private MediaRemote framework) would see every
+player, browsers included, but since macOS 15.4 it answers only Apple's
+own processes. Working around that means a helper run through a
+system binary that still has access, which is a subprocess and a
+private-API dependency for the daemon. Tannoy instead follows the two
+players that publish their state: Music and Spotify post a distributed
+notification on every change, so the bar still updates from signals.
+AppleScript runs on the main thread, gives up after 3 seconds, and is only
+sent to an app that is running (AppleScript would launch one that is not).
+The first control asks for Automation permission.
+
+The Windows source keeps the WinRT callbacks small: each queues a message
+for one worker thread, which reads the session and reports it. Every WinRT
+call waits at most 3 seconds.
 
 ## MPRIS
 
