@@ -67,3 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
+        # Advisories are dependencies.yml's, weekly: a new one must not fail
+        # a push that has nothing to do with it.
+        with:
+          command: check bans licenses sources
