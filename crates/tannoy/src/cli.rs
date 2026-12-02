@@ -200,15 +200,7 @@ fn start_daemon() -> Result<()> {
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone()?)
             .stderr(out);
-        use std::os::unix::process::CommandExt;
-        // Its own session, so restarting the bar does not take the daemon
-        // with it.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+        detach(&mut cmd);
         Ok(cmd.spawn()?)
     };
     let mut child = spawn()?;
@@ -226,6 +218,37 @@ fn start_daemon() -> Result<()> {
     Err(anyhow!("the daemon did not start; see {}", log.display()))
 }
 
+/// Its own session, so restarting the bar does not take the daemon with it.
+#[cfg(unix)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+/// No console window, and its own process group, so a Ctrl-C in the
+/// terminal that started it does not stop the daemon.
+#[cfg(windows)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
+/// The drawer is a Wayland layer-shell window.
+#[cfg(not(target_os = "linux"))]
+fn open(_toggle: bool, _args: &[String]) -> Result<i32> {
+    Err(anyhow!(
+        "the drawer is Linux only for now; `tannoy status` shows what is playing"
+    ))
+}
+
+#[cfg(target_os = "linux")]
 fn open(toggle: bool, args: &[String]) -> Result<i32> {
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the icon.
@@ -244,6 +267,7 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
 
 /// Runs the new `tannoy bar` in this process (same pid, same stdout to
 /// waybar) after an upgrade replaced the binary.
+#[cfg(target_os = "linux")]
 fn reexec_bar() {
     use std::os::unix::process::CommandExt;
     if let Some(exe) = paths::exe() {
@@ -262,6 +286,7 @@ fn bar() -> Result<i32> {
     loop {
         // An upgrade: the old daemon retired and ended the stream. Become the
         // new bar, which starts the new daemon.
+        #[cfg(target_os = "linux")]
         if paths::exe_replaced() {
             reexec_bar();
         }
@@ -433,6 +458,39 @@ fn doctor() -> Result<i32> {
         ),
         None => check(None, "config", "no config file, using defaults"),
     }
+    #[cfg(target_os = "linux")]
+    {
+        failed |= bus_checks(&cfg);
+    }
+    let alive = tannoy_core::transport::daemon_alive();
+    check(
+        alive.then_some(true),
+        "daemon",
+        if alive {
+            "running"
+        } else {
+            "not running (`tannoy bar` or a command starts it)"
+        },
+    );
+    #[cfg(target_os = "linux")]
+    desktop_checks(&cfg);
+    #[cfg(not(target_os = "linux"))]
+    platform_checks(&cfg, alive);
+    check(
+        None,
+        "art cache",
+        &paths::tilde(&paths::art_dir()).to_string(),
+    );
+    #[cfg(target_os = "linux")]
+    drawer_check();
+    Ok(if failed { 1 } else { 0 })
+}
+
+/// The session bus, its MPRIS players and do not disturb. True when a
+/// check failed.
+#[cfg(target_os = "linux")]
+fn bus_checks(cfg: &Config) -> bool {
+    let mut failed = false;
     match crate::dbus::connect() {
         Ok(conn) => {
             check(Some(true), "session bus", "connected");
@@ -477,16 +535,12 @@ fn doctor() -> Result<i32> {
             check(Some(false), "session bus", &format!("{e:#}"));
         }
     }
-    let alive = tannoy_core::transport::daemon_alive();
-    check(
-        alive.then_some(true),
-        "daemon",
-        if alive {
-            "running"
-        } else {
-            "not running (`tannoy bar` or a command starts it)"
-        },
-    );
+    failed
+}
+
+/// Hyprland, the compositor and waybar.
+#[cfg(target_os = "linux")]
+fn desktop_checks(cfg: &Config) {
     match tannoy_core::screencast::socket() {
         Some(_) if cfg.dnd.screen_share => check(
             Some(true),
@@ -564,11 +618,10 @@ fn doctor() -> Result<i32> {
             ),
         );
     }
-    check(
-        None,
-        "art cache",
-        &paths::tilde(&paths::art_dir()).to_string(),
-    );
+}
+
+#[cfg(target_os = "linux")]
+fn drawer_check() {
     let board = paths::exe()
         .and_then(|e| e.parent().map(|d| d.join("tannoy-board")))
         .filter(|p| p.exists());
@@ -580,7 +633,53 @@ fn doctor() -> Result<i32> {
             "tannoy-board not next to tannoy; it must be on PATH",
         ),
     }
-    Ok(if failed { 1 } else { 0 })
+}
+
+/// What Tannoy has on Windows and macOS: a native source for players, the
+/// CLI and the daemon, but no bar or drawer yet.
+#[cfg(not(target_os = "linux"))]
+fn platform_checks(cfg: &Config, alive: bool) {
+    let source = if cfg!(windows) {
+        "the system media controls (SMTC)"
+    } else {
+        "Music and Spotify"
+    };
+    let players = alive
+        .then(snapshot)
+        .flatten()
+        .map(|s| {
+            s.players
+                .iter()
+                .filter(|p| !cfg.ignored(&p.key))
+                .map(|p| p.key.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    check(
+        None,
+        "players",
+        &format!(
+            "from {source}: {}",
+            if !alive {
+                "the daemon is not running".to_string()
+            } else if players.is_empty() {
+                "none running".to_string()
+            } else {
+                players.join(", ")
+            }
+        ),
+    );
+    check(
+        None,
+        "do not disturb",
+        "not read on this platform yet; titles always show",
+    );
+    check(
+        None,
+        "bar",
+        "no waybar here; `tannoy status` and the media commands work",
+    );
+    check(None, "drawer", "Linux only for now");
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 //! [`Effect`]s that [`Model::refresh`] returns.
 
 use crate::config::Config;
-use crate::model::{Player, Snapshot};
+use crate::model::{Player, Snapshot, Status};
 use crate::mpris::{self, Props};
 use std::collections::{BTreeMap, HashMap};
 
@@ -88,6 +88,28 @@ impl Model {
                 mpris::apply_root(p, props);
             }
         }
+    }
+
+    /// A source that reads a player whole (SMTC on Windows, Music and
+    /// Spotify on macOS) reports it here, keyed by its `bus`. It keeps when
+    /// it started playing, which the pick goes by; one the config ignores
+    /// is dropped. True when anything changed.
+    pub fn put(&mut self, mut p: Player, now: f64) -> bool {
+        if self.cfg.ignored(&p.key) {
+            return self.forget(&p.bus);
+        }
+        let old = self.players.get(&p.bus);
+        let was_playing = old.is_some_and(|o| o.status == Status::Playing);
+        p.last_playing = match old {
+            _ if p.status == Status::Playing && !was_playing => now,
+            Some(o) => o.last_playing,
+            None => 0.0,
+        };
+        if old == Some(&p) {
+            return false;
+        }
+        self.players.insert(p.bus.clone(), p);
+        true
     }
 
     /// A player's name lost its owner. True when it was tracked.
@@ -249,7 +271,6 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Status;
     use crate::mpris::props_from_busctl;
 
     const CHROME: &str = "org.mpris.MediaPlayer2.chromium.instance910";
@@ -465,5 +486,48 @@ mod tests {
         assert!(m.reload(Config::default(), Some("config.toml: bad".into())));
         m.refresh(1.0, |_| None);
         assert_eq!(m.snap.config_error.as_deref(), Some("config.toml: bad"));
+    }
+
+    fn native(bus: &str, status: Status) -> Player {
+        Player {
+            status,
+            name: bus.into(),
+            ..Player::new(bus)
+        }
+    }
+
+    #[test]
+    fn a_whole_player_keeps_when_it_started_playing() {
+        let mut m = Model::default();
+        assert!(m.put(native("spotify", Status::Paused), 5.0));
+        assert_eq!(m.players["spotify"].last_playing, 0.0);
+        assert!(m.put(native("spotify", Status::Playing), 10.0));
+        assert_eq!(m.players["spotify"].last_playing, 10.0);
+        // Still playing: the same reading is no change, and the start stays.
+        assert!(!m.put(native("spotify", Status::Playing), 20.0));
+        assert_eq!(m.players["spotify"].last_playing, 10.0);
+        assert!(m.put(native("spotify", Status::Paused), 30.0));
+        assert_eq!(m.players["spotify"].last_playing, 10.0);
+    }
+
+    #[test]
+    fn the_last_player_to_start_wins() {
+        let mut m = Model::default();
+        m.put(native("spotify", Status::Playing), 10.0);
+        m.put(native("chrome", Status::Playing), 20.0);
+        m.refresh(20.0, |_| None);
+        assert_eq!(m.snap.active.as_deref(), Some("chrome"));
+        m.put(native("spotify", Status::Paused), 25.0);
+        m.put(native("spotify", Status::Playing), 30.0);
+        m.refresh(30.0, |_| None);
+        assert_eq!(m.snap.active.as_deref(), Some("spotify"));
+    }
+
+    #[test]
+    fn an_ignored_player_is_never_put() {
+        let mut m = Model::default();
+        m.cfg.players.ignore = vec!["chrome".into()];
+        assert!(!m.put(native("chrome", Status::Playing), 1.0));
+        assert!(m.players.is_empty());
     }
 }

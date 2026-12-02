@@ -1,41 +1,33 @@
-//! The daemon: tracks every MPRIS player from D-Bus signals, keeps the
-//! snapshot, serves the socket, feeds the bar module, caches cover art,
-//! and starts the drawer the first time it is asked for.
+//! The daemon: keeps the snapshot of every player the platform's
+//! [`Source`] reports, serves the socket, feeds the bar module, caches cover
+//! art, and starts the drawer the first time it is asked for.
 //!
-//! Nothing here polls for metadata. Players announce changes with
-//! PropertiesChanged, come and go with NameOwnerChanged, and report jumps
-//! with Seeked; swaync announces do not disturb with its Subscribe signals;
-//! Hyprland's event socket announces screen shares.
-//! The one thing MPRIS never signals is the position, so the daemon reads
-//! it about once a second while the drawer is open, and never otherwise.
-//! Every D-Bus call and download runs on a helper thread or a client's
-//! connection thread, never under the lock that feeds the bar.
+//! Nothing here polls for metadata: the source reports changes as they
+//! happen. The one thing players never announce is the position, so the
+//! daemon reads it about once a second while the drawer is open, and never
+//! otherwise. Every call to a player and every download runs on a helper
+//! thread or a client's connection thread, never under the lock that feeds
+//! the bar.
 
-use crate::dbus;
+use crate::source::{Control, Source};
 use anyhow::{Result, anyhow};
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tannoy_core::config::Config;
 use tannoy_core::model::Player;
-use tannoy_core::mpris::{self, PATH, PLAYER_IFACE, ROOT_IFACE};
 use tannoy_core::protocol::{Event, Reply, Request, SubKind};
 use tannoy_core::state::{Effect, Model};
-use tannoy_core::transport::{Listener, Stream};
-use tannoy_core::{art, dnd, paths};
-use zbus::Connection;
-use zbus::MatchRule;
-use zbus::OwnedVariant;
-use zbus::message::Type as MsgType;
+use tannoy_core::transport::{Auth, Listener, Stream};
+use tannoy_core::{art, mpris, paths};
 
 /// How often the position is read while the drawer is open.
 const POSITION_EVERY: Duration = Duration::from_secs(1);
 
-struct State {
+pub(crate) struct State {
     /// Players, pick, do not disturb, config and art: everything that is
     /// not a connection, kept testable in tannoy-core.
-    m: Model,
+    pub m: Model,
     visible: bool,
     /// The first scan of the bus is done; commands wait for it.
     ready: bool,
@@ -50,13 +42,16 @@ struct State {
 pub struct Daemon {
     state: Mutex<State>,
     cv: Condvar,
-    conn: Connection,
+    source: Arc<dyn Source>,
+    /// The session bus, for do not disturb.
+    #[cfg(target_os = "linux")]
+    bus: zbus::Connection,
 }
 
-type Shared = Arc<Daemon>;
+pub(crate) type Shared = Arc<Daemon>;
 
 impl Daemon {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -129,26 +124,9 @@ fn save_pick(picked: Option<&str>) {
     let _ = std::fs::write(paths::state_file(), format!("{body}\n"));
 }
 
-/// Sends `SIGRTMIN+n` to every waybar of this user that handles it, so
-/// its image module runs `tannoy art` again.
-fn signal_waybar(n: u8) {
-    if n == 0 {
-        return;
-    }
-    let sig = libc::SIGRTMIN() + n as i32;
-    let uid = unsafe { libc::getuid() };
-    for (pid, status) in tannoy_core::proc::find(std::path::Path::new("/proc"), "waybar", uid) {
-        if tannoy_core::proc::catches(&status, sig) {
-            unsafe {
-                libc::kill(pid, sig);
-            }
-        }
-    }
-}
-
 /// Tells the drawer to exit and exits: a restart, or an upgrade replaced
 /// this binary. Bars see their stream end and start the new daemon.
-fn retire(st: &mut State) -> ! {
+pub(crate) fn retire(st: &mut State) -> ! {
     let quit = event_line(&Event::Quit);
     for b in std::mem::take(&mut st.boards) {
         b.send(&quit);
@@ -164,7 +142,7 @@ fn retire(st: &mut State) -> ! {
 ///
 /// An upgrade that replaced this binary is noticed here, on the next thing
 /// that happens, and the old daemon retires instead of serving old code.
-fn refresh(d: &Shared, st: &mut State) {
+pub(crate) fn refresh(d: &Shared, st: &mut State) {
     if paths::exe_replaced() {
         retire(st);
     }
@@ -179,8 +157,11 @@ fn refresh(d: &Shared, st: &mut State) {
                 broadcast(&mut st.bars, &line);
             }
             Effect::SignalWaybar => {
-                let n = st.m.cfg.art.signal;
-                std::thread::spawn(move || signal_waybar(n));
+                #[cfg(target_os = "linux")]
+                {
+                    let n = st.m.cfg.art.signal;
+                    std::thread::spawn(move || crate::desktop::signal_waybar(n));
+                }
             }
         }
     }
@@ -219,270 +200,22 @@ fn fetch_art(d: Shared, url: String, timeout: u64) {
     });
 }
 
-/// Starts tracking a player: maps its unique name, then reads both MPRIS
-/// interfaces on this helper thread.
-fn load(d: Shared, bus: String) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        // Skip the bus calls for a player the config ignores.
-        if d.lock().m.cfg.ignored(mpris::suffix(&bus)) {
-            return;
-        }
-        let Some(owner) = dbus::name_owner(&d.conn, &bus) else {
-            return;
-        };
-        if !d.lock().m.track(&bus, &owner) {
-            return;
-        }
-        let player = dbus::get_all(&d.conn, &bus, PLAYER_IFACE);
-        let root = dbus::get_all(&d.conn, &bus, ROOT_IFACE);
-        if let Err(e) = &player {
-            eprintln!("tannoy: reading {bus}: {e:#}");
-        }
-        let mut st = d.lock();
-        st.m.loaded(
-            &bus,
-            player.as_ref().ok(),
-            root.as_ref().ok(),
-            tannoy_core::now(),
-        );
-        refresh(&d, &mut st);
-    })
-}
-
-fn forget(d: &Shared, bus: &str) {
+/// A player went away. Used by every source.
+pub(crate) fn forget(d: &Shared, bus: &str) {
     let mut st = d.lock();
     if st.m.forget(bus) {
         refresh(d, &mut st);
     }
 }
 
-fn rule(iface: &str, member: &str, path: &str) -> Result<MatchRule<'static>> {
-    Ok(MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .interface(iface.to_string())
-        .member(member.to_string())
-        .path(path.to_string())
-        .build()?)
-}
-
-/// Players appearing and leaving, and swaync starting or stopping.
-fn watch_names(d: Shared) -> Result<()> {
-    let r = rule(
-        "org.freedesktop.DBus",
-        "NameOwnerChanged",
-        "/org/freedesktop/DBus",
-    )?;
-    for msg in dbus::signals(&d.conn, r, 256)? {
-        let Ok(msg) = msg else { continue };
-        let Ok((name, old, new)) = msg.body().deserialize::<(String, String, String)>() else {
-            continue;
-        };
-        if mpris::is_player_bus(&name) {
-            if !old.is_empty() {
-                forget(&d, &name);
-            }
-            if !new.is_empty() {
-                load(d.clone(), name);
-            }
-        } else if name == dbus::SWAYNC || name == dnd::NOTIFICATIONS {
-            // A notification daemon started or stopped.
-            let d = d.clone();
-            std::thread::spawn(move || {
-                if new.is_empty() {
-                    set_dnd(&d, false);
-                } else {
-                    std::thread::sleep(Duration::from_millis(300));
-                    reread_dnd(&d);
-                }
-            });
-        }
-    }
-    Err(anyhow!("the session bus closed"))
-}
-
-/// Metadata, status and capability changes.
-fn watch_properties(d: Shared) -> Result<()> {
-    let r = rule("org.freedesktop.DBus.Properties", "PropertiesChanged", PATH)?;
-    for msg in dbus::signals(&d.conn, r, 256)? {
-        let Ok(msg) = msg else { continue };
-        let header = msg.header();
-        let Some(sender) = header.sender().map(|s| s.to_string()) else {
-            continue;
-        };
-        let Ok((iface, changed, invalidated)) =
-            msg.body()
-                .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
-        else {
-            continue;
-        };
-        let props = dbus::props(&changed);
-        let mut st = d.lock();
-        let Some(bus) = st.m.properties(&sender, &iface, &props, tannoy_core::now()) else {
-            continue;
-        };
-        refresh(&d, &mut st);
-        drop(st);
-        // A player may announce a change without the new value; read it.
-        if iface == PLAYER_IFACE && !invalidated.is_empty() {
-            load(d.clone(), bus);
-        }
-    }
-    Err(anyhow!("the session bus closed"))
-}
-
-/// Jumps in position (the player's own scrub bar, or ours).
-fn watch_seeked(d: Shared) -> Result<()> {
-    let r = rule(PLAYER_IFACE, "Seeked", PATH)?;
-    for msg in dbus::signals(&d.conn, r, 64)? {
-        let Ok(msg) = msg else { continue };
-        let header = msg.header();
-        let Some(sender) = header.sender().map(|s| s.to_string()) else {
-            continue;
-        };
-        let Ok((pos,)) = msg.body().deserialize::<(i64,)>() else {
-            continue;
-        };
-        let mut st = d.lock();
-        if st.m.seeked(&sender, pos, tannoy_core::now()) {
-            refresh(&d, &mut st);
-        }
-    }
-    Err(anyhow!("the session bus closed"))
-}
-
-/// swaync's do not disturb, from its Subscribe signals.
-fn watch_dnd(d: Shared) -> Result<()> {
-    let r = MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .interface(dbus::SWAYNC)
-        .path(dbus::SWAYNC_PATH)
-        .build()?;
-    for msg in dbus::signals(&d.conn, r, 64)? {
-        let Ok(msg) = msg else { continue };
-        let header = msg.header();
-        let member = header.member().map(|m| m.to_string()).unwrap_or_default();
-        // SubscribeV2 is (count, dnd, cc_open, inhibited); Subscribe drops
-        // the last.
-        let args = match member.as_str() {
-            "SubscribeV2" => msg
-                .body()
-                .deserialize::<(u32, bool, bool, bool)>()
-                .ok()
-                .map(|(n, d, c, i)| vec![n.into(), d.into(), c.into(), i.into()]),
-            "Subscribe" => msg
-                .body()
-                .deserialize::<(u32, bool, bool)>()
-                .ok()
-                .map(|(n, d, c)| vec![n.into(), d.into(), c.into()]),
-            _ => None,
-        };
-        let dnd = args.and_then(|a| tannoy_core::swaync::dnd_from_signal(&member, &a));
-        if let Some(dnd) = dnd {
-            set_dnd(&d, dnd);
-        }
-    }
-    Err(anyhow!("the session bus closed"))
-}
-
-/// dunst's pause or mako's modes, from PropertiesChanged on `path`. mako
-/// sends only the name of what changed, so its modes are read again on a
-/// helper thread, never while this stream waits.
-fn watch_notifier(d: Shared, path: &str) -> Result<()> {
-    let r = rule("org.freedesktop.DBus.Properties", "PropertiesChanged", path)?;
-    for msg in dbus::signals(&d.conn, r, 64)? {
-        let Ok(msg) = msg else { continue };
-        let Ok((iface, changed, invalidated)) =
-            msg.body()
-                .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
-        else {
-            continue;
-        };
-        let props = dbus::props(&changed);
-        if let Some(paused) = dnd::dunst_paused(&iface, &props) {
-            set_dnd(&d, paused);
-        } else if dnd::mako_modes_changed(&iface, &props, &invalidated) {
-            let d = d.clone();
-            std::thread::spawn(move || {
-                let mode = d.lock().m.cfg.dnd.mako_mode.clone();
-                if let Some(modes) = dbus::mako_modes(&d.conn) {
-                    set_dnd(&d, dnd::mako_dnd(&modes, &mode));
-                }
-            });
-        }
-    }
-    Err(anyhow!("the session bus closed"))
-}
-
-fn watch_dunst(d: Shared) -> Result<()> {
-    watch_notifier(d, dnd::DUNST_PATH)
-}
-
-fn watch_mako(d: Shared) -> Result<()> {
-    watch_notifier(d, dnd::MAKO_PATH)
-}
-
-fn set_dnd(d: &Shared, dnd: bool) {
+/// A source's full reading of one player (SMTC, macOS): applied, and the
+/// bar and drawer told when it changed.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn put(d: &Shared, p: tannoy_core::model::Player) {
     let mut st = d.lock();
-    if st.m.set_dnd(dnd) {
+    if st.m.put(p, tannoy_core::now()) {
         refresh(d, &mut st);
     }
-}
-
-/// Reads do not disturb from whichever notification daemon runs. Call it on
-/// a helper thread.
-fn reread_dnd(d: &Shared) {
-    let mode = d.lock().m.cfg.dnd.mako_mode.clone();
-    let dnd = dbus::read_dnd(&d.conn, &mode).is_some_and(|(_, on)| on);
-    set_dnd(d, dnd);
-}
-
-/// A screen share started or ended: titles hide while one runs, as they
-/// do for do not disturb. Tannoy reads the share and changes nothing
-/// outside itself.
-fn screen_shared(d: &Shared, on: bool) {
-    let mut st = d.lock();
-    if st.m.set_sharing(on) {
-        refresh(d, &mut st);
-    }
-}
-
-/// Screen shares from Hyprland's event socket. Ends when Tannoy is not
-/// running under Hyprland or Hyprland goes away.
-fn watch_screencast(d: Shared) {
-    while let Some(path) = tannoy_core::screencast::socket() {
-        if let Ok(s) = std::os::unix::net::UnixStream::connect(&path) {
-            let mut shares = tannoy_core::screencast::Shares::default();
-            for line in BufReader::new(s).lines() {
-                let Ok(line) = line else { break };
-                if let Some(on) = shares.apply(&line) {
-                    screen_shared(&d, on);
-                }
-            }
-            if shares.sharing() {
-                screen_shared(&d, false);
-            }
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-}
-
-/// Keeps a watcher alive: if its stream ends, it starts again. If the bus
-/// itself is gone (the session ended), the daemon exits instead of retrying
-/// forever; the next session's bar starts a new one.
-fn keep(d: &Shared, name: &'static str, f: fn(Shared) -> Result<()>) {
-    let d = d.clone();
-    std::thread::spawn(move || {
-        loop {
-            if let Err(e) = f(d.clone()) {
-                eprintln!("tannoy: {name} watcher: {e:#}");
-            }
-            if !dbus::bus_alive(&d.conn) {
-                eprintln!("tannoy: the session bus is gone");
-                retire(&mut d.lock());
-            }
-            std::thread::sleep(Duration::from_secs(2));
-        }
-    });
 }
 
 /// Reads the position about once a second while the drawer is open, and
@@ -499,16 +232,16 @@ fn ticker(d: Shared) {
                 .unwrap_or_else(|e| e.into_inner().0);
         if st.visible
             && !st.position_busy
-            && let Some(bus) = st.m.snap.active.clone()
+            && let Some(p) = st.m.snap.active_player().cloned()
         {
             st.position_busy = true;
             let d = d.clone();
             std::thread::spawn(move || {
-                let pos = dbus::position(&d.conn, &bus);
+                let pos = d.source.position(&p);
                 let mut st = d.lock();
                 st.position_busy = false;
                 if let Ok(pos) = pos
-                    && st.m.position(&bus, pos, tannoy_core::now())
+                    && st.m.position(&p.bus, pos, tannoy_core::now())
                 {
                     refresh(&d, &mut st);
                 }
@@ -518,7 +251,9 @@ fn ticker(d: Shared) {
 }
 
 /// Rereads the config after inotify saw it change. One save can arrive as
-/// several events; only a config that really changed is applied.
+/// several events; only a config that really changed is applied. Only
+/// Linux watches the config for now.
+#[cfg(target_os = "linux")]
 fn reload_config(d: &Shared) {
     let (cfg, err) = Config::load();
     let mut st = d.lock();
@@ -527,21 +262,13 @@ fn reload_config(d: &Shared) {
     }
     refresh(d, &mut st);
     let d2 = d.clone();
-    std::thread::spawn(move || rescan(&d2));
+    std::thread::spawn(move || d2.source.scan(&d2));
     // `dnd.mako_mode` may have changed.
-    let d3 = d.clone();
-    std::thread::spawn(move || reread_dnd(&d3));
-}
-
-/// Loads every player on the bus that is not tracked yet.
-fn rescan(d: &Shared) -> Vec<std::thread::JoinHandle<()>> {
-    let names = dbus::list_players(&d.conn).unwrap_or_default();
-    let known: Vec<String> = d.lock().m.players.keys().cloned().collect();
-    names
-        .into_iter()
-        .filter(|n| !known.contains(n))
-        .map(|n| load(d.clone(), n))
-        .collect()
+    #[cfg(target_os = "linux")]
+    {
+        let d3 = d.clone();
+        std::thread::spawn(move || crate::desktop::reread_dnd(&d3, &d3.bus));
+    }
 }
 
 /// Starts `tannoy-board`, preferring the one installed next to `tannoy`.
@@ -596,11 +323,6 @@ fn to_board(st: &mut State, ev: Event) {
     }
 }
 
-/// A usable `mpris:trackid` for SetPosition.
-fn valid_track_id(id: &str) -> bool {
-    id.starts_with('/') && id != "/org/mpris/MediaPlayer2/TrackList/NoTrack"
-}
-
 /// The active player, once the first scan is done.
 fn active(d: &Shared) -> Result<Player> {
     let mut st = d.lock();
@@ -631,11 +353,7 @@ fn seek_to(d: &Shared, p: &Player, current: u64, target: i64) -> Result<()> {
         // Seeking past the end skips the track; stop just short of it.
         target = target.min(len.saturating_sub(1_000_000) as i64);
     }
-    if valid_track_id(&p.track.id) {
-        dbus::set_position(&d.conn, &p.bus, &p.track.id, target)?;
-    } else {
-        dbus::seek(&d.conn, &p.bus, target - current as i64)?;
-    }
+    d.source.control(p, Control::Position { target, current })?;
     let mut st = d.lock();
     st.m.position(&p.bus, target, tannoy_core::now());
     refresh(d, &mut st);
@@ -644,22 +362,23 @@ fn seek_to(d: &Shared, p: &Player, current: u64, target: i64) -> Result<()> {
 
 fn control(d: &Shared, req: Request) -> Result<()> {
     let p = active(d)?;
+    let send = |c: Control| d.source.control(&p, c);
     match req {
-        Request::PlayPause => dbus::player_call(&d.conn, &p.bus, "PlayPause"),
+        Request::PlayPause => send(Control::PlayPause),
         Request::Next if !p.can_go_next => Err(anyhow!("{} has no next track", p.name)),
-        Request::Next => dbus::player_call(&d.conn, &p.bus, "Next"),
+        Request::Next => send(Control::Next),
         Request::Previous if !p.can_go_previous => Err(anyhow!("{} has no previous track", p.name)),
-        Request::Previous => dbus::player_call(&d.conn, &p.bus, "Previous"),
+        Request::Previous => send(Control::Previous),
         Request::Raise if !p.can_raise => {
             Err(anyhow!("{} cannot bring its window forward", p.name))
         }
-        Request::Raise => dbus::raise(&d.conn, &p.bus),
+        Request::Raise => send(Control::Raise),
         Request::Shuffle { on } => {
             let Some(cur) = p.shuffle else {
                 return Err(anyhow!("{} has no shuffle", p.name));
             };
             let on = on.unwrap_or(!cur);
-            dbus::set_player_prop(&d.conn, &p.bus, "Shuffle", on.into())
+            send(Control::Shuffle(on))
         }
         Request::Loop { status } => {
             if p.loop_status.is_none() {
@@ -670,12 +389,14 @@ fn control(d: &Shared, req: Request) -> Result<()> {
                     .ok_or_else(|| anyhow!("`{s}` is not none, track or playlist"))?,
                 None => p.next_loop_status(),
             };
-            dbus::set_player_prop(&d.conn, &p.bus, "LoopStatus", next.into())
+            send(Control::Loop(next))
         }
         Request::Seek { offset } => {
             // Read the position fresh: it is only polled while the drawer
             // is open.
-            let now = dbus::position(&d.conn, &p.bus)
+            let now = d
+                .source
+                .position(&p)
                 .map(|x| x.max(0) as u64)
                 .unwrap_or_else(|_| p.position_now(tannoy_core::now()));
             seek_to(d, &p, now, now as i64 + (offset * 1e6) as i64)
@@ -688,12 +409,15 @@ fn control(d: &Shared, req: Request) -> Result<()> {
     }
 }
 
-fn handle(d: Shared, stream: Stream) {
+fn handle(d: Shared, auth: &Auth, stream: Stream) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
     let mut writer = stream;
-    let reader = BufReader::new(read_half);
+    let mut reader = BufReader::new(read_half);
+    if !auth.check(&mut reader) {
+        return;
+    }
     for line in reader.lines() {
         let Ok(line) = line else { return };
         if line.trim().is_empty() {
@@ -811,12 +535,23 @@ pub fn run() -> Result<i32> {
         }
         Err(e) => return Err(e),
     };
-    let conn = dbus::connect()?;
+    #[cfg(target_os = "linux")]
+    let (source, bus): (Arc<dyn Source>, _) = {
+        let m = crate::mpris::Mpris::connect()?;
+        let bus = m.conn().clone();
+        (Arc::new(m), bus)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let source = crate::source::native()?;
     let (cfg, cfg_error) = Config::load();
     if let Some(e) = &cfg_error {
         eprintln!("tannoy: {e}");
     }
-    let dnd = dbus::read_dnd(&conn, &cfg.dnd.mako_mode).is_some_and(|(_, on)| on);
+    #[cfg(target_os = "linux")]
+    let dnd = crate::desktop::dnd_now(&bus, &cfg.dnd.mako_mode);
+    // Do not disturb is read from Linux notification daemons only.
+    #[cfg(not(target_os = "linux"))]
+    let dnd = false;
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(State {
             m: Model::new(cfg, cfg_error, load_pick(), dnd),
@@ -829,23 +564,18 @@ pub fn run() -> Result<i32> {
             position_busy: false,
         }),
         cv: Condvar::new(),
-        conn,
+        source,
+        #[cfg(target_os = "linux")]
+        bus,
     });
     // Watch first, then scan, so nothing that changes in between is lost.
-    keep(&d, "player", watch_names);
-    keep(&d, "properties", watch_properties);
-    keep(&d, "seek", watch_seeked);
-    keep(&d, "do not disturb", watch_dnd);
-    keep(&d, "dunst", watch_dunst);
-    keep(&d, "mako", watch_mako);
-    {
-        let d = d.clone();
-        std::thread::spawn(move || watch_screencast(d));
-    }
+    d.source.watch(&d);
+    #[cfg(target_os = "linux")]
+    crate::desktop::watch(&d, &d.bus);
     {
         let d = d.clone();
         std::thread::spawn(move || {
-            for h in rescan(&d) {
+            for h in d.source.scan(&d) {
                 let _ = h.join();
             }
             let mut st = d.lock();
@@ -858,6 +588,7 @@ pub fn run() -> Result<i32> {
         let d = d.clone();
         std::thread::spawn(move || ticker(d));
     }
+    #[cfg(target_os = "linux")]
     {
         let d = d.clone();
         std::thread::spawn(move || {
@@ -865,12 +596,34 @@ pub fn run() -> Result<i32> {
             eprintln!("tannoy: cannot watch the config; restart to pick up changes");
         });
     }
-    eprintln!("tannoy: listening on {}", paths::socket_path().display());
+    #[cfg(not(target_os = "linux"))]
+    eprintln!("tannoy: config changes apply after `tannoy restart`");
+    eprintln!(
+        "tannoy: {} players, listening on {}",
+        d.source.name(),
+        paths::socket_path().display()
+    );
+    // macOS delivers the players' notifications to the main thread's run
+    // loop, so the main thread runs that and another one accepts.
+    #[cfg(target_os = "macos")]
+    {
+        let d2 = d.clone();
+        std::thread::spawn(move || serve(d2, listener));
+        crate::macos::main_loop(&d)
+    }
+    #[cfg(not(target_os = "macos"))]
+    serve(d, listener)
+}
+
+/// Accepts clients forever, one thread each.
+fn serve(d: Shared, listener: Listener) -> ! {
+    let auth = listener.auth();
     loop {
         match listener.accept() {
             Ok(stream) => {
                 let d = d.clone();
-                std::thread::spawn(move || handle(d, stream));
+                let auth = auth.clone();
+                std::thread::spawn(move || handle(d, &auth, stream));
             }
             Err(e) => {
                 eprintln!("tannoy: accept failed: {e}");
@@ -885,7 +638,7 @@ mod tests {
     use super::*;
 
     fn pair() -> (Stream, Stream) {
-        let (a, b) = Stream::pair().unwrap();
+        let (a, b) = tannoy_core::transport::pair().unwrap();
         a.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
         (a, b)
     }
@@ -920,14 +673,5 @@ mod tests {
         );
         assert!(subs.is_empty(), "the stuck subscriber was kept");
         drop(unread);
-    }
-
-    #[test]
-    fn track_ids() {
-        assert!(valid_track_id(
-            "/org/chromium/MediaPlayer2/TrackList/Track62E6C8AAB7C2EEA1334E85716070335A"
-        ));
-        assert!(!valid_track_id("/org/mpris/MediaPlayer2/TrackList/NoTrack"));
-        assert!(!valid_track_id(""));
     }
 }
