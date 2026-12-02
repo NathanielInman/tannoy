@@ -1,7 +1,7 @@
 # Maintainer: Nathaniel Inman
 
 pkgname=tannoy-bin
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Now playing for waybar: every MPRIS player, cover art in the bar and a drawer that opens from the icon"
 arch=('x86_64' 'aarch64')
@@ -18,21 +18,17 @@ provides=('tannoy')
 conflicts=('tannoy')
 source_x86_64=("tannoy-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/tannoy-x86_64-unknown-linux-gnu.tar.gz")
 source_aarch64=("tannoy-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/tannoy-aarch64-unknown-linux-gnu.tar.gz")
-sha256sums_x86_64=('cfdf215e729c544049da72b426ed1c245b6ba7bbf7e89f6a4f2957923a760be7')
-sha256sums_aarch64=('b11acdde62f8e90826dd5808c3b63dc7da74e13be54b7a1c12c61b85c13e3780')
+sha256sums_x86_64=('843f3f9cf18d6b23c9fb1795aa68e186bb27bf52987a9641aa012cb00f9b2364')
+sha256sums_aarch64=('dda188b2b628b158967c27477b1d77bb15e8c1d881728f95323e42ad3efa937f')
 
 package() {
   install -Dm755 tannoy tannoy-board -t "$pkgdir/usr/bin/"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
-  # Releases after 0.1.0 also carry the man page, completions, the user unit
-  # and examples.
-  if [[ -d man ]]; then
-    install -Dm644 man/tannoy.1 -t "$pkgdir/usr/share/man/man1/"
-    install -Dm644 completions/tannoy.bash "$pkgdir/usr/share/bash-completion/completions/tannoy"
-    install -Dm644 completions/_tannoy -t "$pkgdir/usr/share/zsh/site-functions/"
-    install -Dm644 completions/tannoy.fish -t "$pkgdir/usr/share/fish/vendor_completions.d/"
-    install -Dm644 systemd/tannoy.service -t "$pkgdir/usr/lib/systemd/user/"
-    install -Dm644 examples/* -t "$pkgdir/usr/share/doc/$pkgname/examples/"
-  fi
+  install -Dm644 man/tannoy.1 -t "$pkgdir/usr/share/man/man1/"
+  install -Dm644 completions/tannoy.bash "$pkgdir/usr/share/bash-completion/completions/tannoy"
+  install -Dm644 completions/_tannoy -t "$pkgdir/usr/share/zsh/site-functions/"
+  install -Dm644 completions/tannoy.fish -t "$pkgdir/usr/share/fish/vendor_completions.d/"
+  install -Dm644 systemd/tannoy.service -t "$pkgdir/usr/lib/systemd/user/"
+  install -Dm644 examples/* -t "$pkgdir/usr/share/doc/$pkgname/examples/"
 }

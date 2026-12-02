@@ -1,7 +1,7 @@
 # Maintainer: Nathaniel Inman
 
 pkgname=tannoy-git
-pkgver=0.1.0.r11.g17af2d4
+pkgver=0.2.0.r0.g98cffb2
 pkgrel=1
 pkgdesc="Now playing for waybar: every MPRIS player, cover art in the bar and a drawer that opens from the icon (git)"
 arch=('x86_64' 'aarch64')
