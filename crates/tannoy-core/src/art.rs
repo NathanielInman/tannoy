@@ -135,7 +135,15 @@ fn read_limited(r: impl std::io::Read) -> Result<Vec<u8>> {
 }
 
 fn download(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder();
+    // macOS builds ureq with the system's TLS instead of rustls.
+    #[cfg(target_os = "macos")]
+    let config = config.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build(),
+    );
+    let agent: ureq::Agent = config
         .timeout_global(Some(timeout))
         .user_agent(concat!("tannoy/", env!("CARGO_PKG_VERSION")))
         .build()

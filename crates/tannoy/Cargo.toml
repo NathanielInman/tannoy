@@ -34,3 +34,10 @@ futures-core = "0.3"
 windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Media", "Media_Control", "Storage", "Storage_Streams"] }
 windows-future = "0.3"
 
+# Music and Spotify: their notifications, AppleScript and the main run loop.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["block2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication", "NSWorkspace"] }
+block2 = "0.6"
+dispatch2 = "0.3"

@@ -7,6 +7,7 @@ pub mod audio;
 pub mod bar;
 pub mod config;
 pub mod dnd;
+pub mod macos;
 pub mod model;
 pub mod mpris;
 pub mod paths;
