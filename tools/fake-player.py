@@ -172,6 +172,8 @@ class Fake:
         return True
 
     def get(self, conn, sender, path, iface, name):
+        if self.a.log_reads and name == "Position":
+            print("read Position", flush=True)
         return self.prop(iface, name)
 
 
@@ -189,6 +191,8 @@ def main():
     ap.add_argument("--trackid", default="/org/tannoy/fake/track")
     ap.add_argument("--can-raise", action="store_true", help="answer Raise")
     ap.add_argument("--modes", action="store_true", help="have Shuffle and LoopStatus")
+    ap.add_argument("--hang", type=float, default=0, help="answer nothing for this many seconds")
+    ap.add_argument("--log-reads", action="store_true", help="print reads of Position")
     ap.add_argument("--status", default="Playing", choices=["Playing", "Paused", "Stopped"])
     args = ap.parse_args()
     args.title = args.title or ["Fake Track"]
@@ -205,6 +209,8 @@ def main():
         fake.conn = conn
         for iface in node.interfaces:
             conn.register_object(PATH, iface, fake.call, fake.get, fake.set)
+        if args.hang:
+            GLib.timeout_add(1, lambda: time.sleep(args.hang))
 
     Gio.bus_own_name(
         Gio.BusType.SESSION, f"org.mpris.MediaPlayer2.{args.name}",
