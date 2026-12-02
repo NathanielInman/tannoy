@@ -14,6 +14,7 @@ pub mod pick;
 pub mod proc;
 pub mod protocol;
 pub mod screencast;
+pub mod smtc;
 pub mod state;
 pub mod swaync;
 pub mod text;

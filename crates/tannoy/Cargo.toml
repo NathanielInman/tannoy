@@ -29,3 +29,8 @@ zbus = { version = "6", default-features = false, features = ["default-rt"] }
 # The Stream trait, to read zbus's signal streams one at a time.
 futures-core = "0.3"
 
+# Players from the system media transport controls.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Media", "Media_Control", "Storage", "Storage_Streams"] }
+windows-future = "0.3"
+

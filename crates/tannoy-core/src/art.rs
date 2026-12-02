@@ -161,12 +161,22 @@ pub fn fetch(dir: &Path, url: &str, timeout: Duration) -> Result<PathBuf> {
         }
         Source::Http(u) => download(&u, timeout)?,
     };
-    let ext = sniff(&bytes).ok_or_else(|| anyhow!("{url} is not an image"))?;
+    store(dir, url, &bytes)
+}
+
+/// Caches an image under `url`'s key and returns its path. For a source
+/// that hands over the image itself (SMTC on Windows) under a made-up key
+/// that [`cached`] then finds.
+pub fn store(dir: &Path, url: &str, bytes: &[u8]) -> Result<PathBuf> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(anyhow!("larger than {} MB", MAX_BYTES / 1024 / 1024));
+    }
+    let ext = sniff(bytes).ok_or_else(|| anyhow!("{url} is not an image"))?;
     std::fs::create_dir_all(dir)?;
     let k = key(url);
     let path = dir.join(format!("{k}.{ext}"));
     let tmp = dir.join(format!(".{k}.tmp"));
-    std::fs::write(&tmp, &bytes)?;
+    std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, &path)?;
     prune(dir, KEEP);
     Ok(path)
@@ -293,6 +303,21 @@ mod tests {
         assert_eq!(hash("a"), "af63dc4c8601ec8c");
     }
 
+    #[test]
+    fn stores_handed_over_images_under_their_key() {
+        let dir = std::env::temp_dir().join(format!("tannoy-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = "smtc:Spotify.exe\u{1f}Song";
+        assert_eq!(cached(&dir, key), None);
+        let got = store(&dir, key, &[0xff, 0xd8, 0xff, 0xe0]).unwrap();
+        assert_eq!(got.extension().unwrap(), "jpg");
+        assert_eq!(cached(&dir, key), Some(got));
+        assert!(store(&dir, "smtc:x", b"<html>").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // `file://` URLs carry Unix paths: MPRIS players write them.
+    #[cfg(unix)]
     #[test]
     fn copies_a_local_file_and_rejects_non_images() {
         let dir = std::env::temp_dir().join(format!("tannoy-art-test-{}", std::process::id()));
