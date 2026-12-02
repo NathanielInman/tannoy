@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -33,7 +34,25 @@ fn xdg_config() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    env_dir("TANNOY_CONFIG_DIR").unwrap_or_else(|| xdg_config().join("tannoy"))
+    if let Some(d) = env_dir("TANNOY_CONFIG_DIR") {
+        return d;
+    }
+    if cfg!(windows) {
+        return env_dir("APPDATA")
+            .unwrap_or_else(|| home().join("AppData/Roaming"))
+            .join("tannoy");
+    }
+    // The XDG layout on macOS too: it is where developers keep dot-files.
+    xdg_config().join("tannoy")
+}
+
+/// `%LOCALAPPDATA%\tannoy`, where Windows keeps state, cache and the
+/// daemon's port.
+#[cfg(windows)]
+fn local_app_data() -> PathBuf {
+    env_dir("LOCALAPPDATA")
+        .unwrap_or_else(|| home().join("AppData/Local"))
+        .join("tannoy")
 }
 
 /// Logs and the picked player.
@@ -41,6 +60,9 @@ pub fn state_dir() -> PathBuf {
     if let Some(d) = env_dir("TANNOY_STATE_DIR") {
         return d;
     }
+    #[cfg(windows)]
+    return local_app_data().join("state");
+    #[cfg(not(windows))]
     env_dir("XDG_STATE_HOME")
         .unwrap_or_else(|| home().join(".local/state"))
         .join("tannoy")
@@ -51,6 +73,9 @@ pub fn cache_dir() -> PathBuf {
     if let Some(d) = env_dir("TANNOY_CACHE_DIR") {
         return d;
     }
+    #[cfg(windows)]
+    return local_app_data().join("cache");
+    #[cfg(not(windows))]
     env_dir("XDG_CACHE_HOME")
         .unwrap_or_else(|| home().join(".cache"))
         .join("tannoy")
@@ -77,17 +102,24 @@ pub fn runtime_dir() -> PathBuf {
         if let Some(d) = env_dir("XDG_RUNTIME_DIR") {
             return d.join("tannoy");
         }
+        // macOS: $TMPDIR is already per-user.
         let base = env_dir("TMPDIR").unwrap_or_else(|| PathBuf::from("/tmp"));
         base.join(format!("tannoy-{}", unsafe { libc::getuid() }))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        home().join(".tannoy").join("run")
+        local_app_data().join("run")
     }
 }
 
+/// Where clients find the daemon: its Unix socket, or on Windows the file
+/// with its port and token.
 pub fn socket_path() -> PathBuf {
-    runtime_dir().join("tannoy.sock")
+    if cfg!(windows) {
+        runtime_dir().join("tannoy.port")
+    } else {
+        runtime_dir().join("tannoy.sock")
+    }
 }
 
 /// Held (flock) by the running daemon, so two daemons started at once by the
