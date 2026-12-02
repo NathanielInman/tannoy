@@ -1,8 +1,15 @@
 # cargo deny check: advisories, licenses, bans and sources for the crates
-# Tannoy actually builds (the two Linux targets it releases for).
+# Tannoy actually builds: the two Linux targets it releases for, Windows
+# and macOS.
 
 [graph]
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "x86_64-pc-windows-gnu",
+  "aarch64-apple-darwin",
+]
 
 [advisories]
 # RustSec advisories are errors; a yanked crate in the lockfile too.
