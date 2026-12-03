@@ -39,8 +39,8 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bar-anchor"
-version = "0.3.1"
-source = "git+https://github.com/NathanielInman/bar-anchor?tag=v0.3.1#c4648ebb83dc0d0293ef103cb3516812011091e3"
+version = "0.3.2"
+source = "git+https://github.com/NathanielInman/bar-anchor?tag=v0.3.2#726bc43038f42aaf4cf747a1cb5cc4f2e757622b"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -48,6 +48,7 @@ dependencies = [
  "gtk4-layer-shell",
  "serde",
  "serde_json",
+ "socket2",
 ]
 
 [[package]]
@@ -210,7 +211,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -439,7 +440,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -996,7 +997,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1284,7 +1285,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
