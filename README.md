@@ -83,7 +83,7 @@ and brings the player's window forward, for players that offer it over MPRIS
 
 ## Install
 
-Tannoy is at 0.2. It runs on Linux with Wayland (Windows and macOS are
+Tannoy is at 0.3. It runs on Linux with Wayland (Windows and macOS are
 [experiments](#windows-and-macos)). Under Hyprland the drawer
 opens at the icon you clicked; under sway and niri it opens on the monitor
 you clicked, at the end of the bar that holds the module (left, center or
