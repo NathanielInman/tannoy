@@ -32,8 +32,9 @@ BG0, BG1 = "#14171c", "#0d0f12"
 PILL, PILL_LINE, PILL_ON = "#24262a", "#3a404d", "#3c4651"
 BAR_FG, BRIGHT, BAR_DIM = "#c5c8c6", "#d8dee9", "#616e88"
 PANEL, PANEL_LINE, WELL = "#1e2024", "#41464e", "#15171a"
-TILE, TILE_LINE = "#25282c", "#2f3237"
-FG, DIM, IDLE = "#c5c8c6", "#7c838e", "#555b64"
+# The drawer: bar-anchor's palette, the look every drawer in the suite shares.
+TILE, TILE_LINE, TRACK = "#2a2d32", "#2f3237", "#3a3e45"
+FG, DIM, IDLE = "#c5c8c6", "#9ea6b2", "#8a919c"
 FROST, GO, AMBER, PURPLE = "#88c0d0", "#a3be8c", "#ebcb8b", "#b48ead"
 FONT = "JetBrains Mono, DejaVu Sans Mono, Menlo, Consolas, monospace"
 
@@ -272,7 +273,7 @@ def draw_drawer(s, scrub=None):
 
     if s.hidden:
         # The same place, a shorter card.
-        o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{HIDDEN_H}" rx="10" fill="{AMBER}" fill-opacity=".07" stroke="{AMBER}" stroke-opacity=".3"/>')
+        o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{HIDDEN_H}" rx="11" fill="{AMBER}" fill-opacity=".07" stroke="{AMBER}" stroke-opacity=".25"/>')
         o.append(tx(P + 11, y + 20, "HIDDEN", 10, AMBER, 700, spacing=1))
         o.append(tx(P + IW - 11, y + 20, "DO NOT DISTURB IS ON", 10, DIM, 700, "end", 1))
         for i, line in enumerate(HIDDEN_LINES):
@@ -293,7 +294,7 @@ def draw_drawer(s, scrub=None):
             o.append(tx(P + ART + 12, ly + lh * 0.78, s_, size, fill, weight, spacing=sp))
             ly += lh + 3
         cy, times_y = y + ART + 4 + 9, y + ART + 4 + 18 + 4 + 11
-        o.append(f'<rect x="{P}" y="{cy - 2}" width="{IW}" height="4" rx="2" fill="{TILE_LINE}"/>')
+        o.append(f'<rect x="{P}" y="{cy - 2}" width="{IW}" height="4" rx="2" fill="{TRACK}"/>')
         spots["scrub"] = (P, cy - 9, IW, 18)
         if scrub:
             o.append(scrub(P, cy, IW, times_y))
@@ -324,7 +325,7 @@ def draw_drawer(s, scrub=None):
             glyph = g_shuffle if name == "shuffle" else g_repeat
             o.append(glyph(cx, cy, FROST if on else DIM))
         else:
-            o.append(f'<rect x="{bx:.1f}" y="{y + .5}" width="{w}" height="{CONTROLS_H - 1}" rx="10" fill="{TILE}" stroke="{TILE_LINE}"/>')
+            o.append(f'<rect x="{bx:.1f}" y="{y}" width="{w}" height="{CONTROLS_H}" rx="10" fill="{TILE}"/>')
             if name in ("back", "fwd"):
                 o.append(g_skip(cx, cy, FG, name == "fwd"))
             else:
@@ -343,14 +344,14 @@ def draw_drawer(s, scrub=None):
         w = 22 + (10 if status else 0) + text_w(name, 11.5)
         o.append(f'<rect x="{cx:.1f}" y="{cy + .5}" width="{w:.1f}" height="21" rx="10.5" fill="none" stroke="{FROST if on else PANEL_LINE}"/>')
         if status:
-            o.append(f'<circle cx="{cx + 14:.1f}" cy="{cy + 11}" r="3" fill="{GO if status == "playing" else DIM if status == "paused" else IDLE}"/>')
+            o.append(f'<circle cx="{cx + 14:.1f}" cy="{cy + 11}" r="3" fill="{GO if status == "playing" else FROST if status == "paused" else IDLE}"/>')
         o.append(tx(cx + (24 if status else 11), cy + 15, name, 11.5, FROST if on else DIM))
         spots[f"chip:{name}"] = (cx, cy, w, 22)
         cx += w + 6
     y += PLAYERS_H + GAP
 
     # Output: the default sink and the switcher.
-    o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{OUTPUT_H}" rx="10" fill="{TILE}" stroke="{TILE_LINE}"/>')
+    o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{OUTPUT_H}" rx="11" fill="{TILE}"/>')
     o.append(tx(P + 11, y + 20, "OUTPUT", 10, DIM, 700, spacing=1))
     o.append(g_speaker(P + 19, y + 40, FROST))
     o.append(tx(P + 36, y + 44.5, "Desk speakers · 35%", 13, FG))
@@ -738,12 +739,14 @@ POD_SCRUB = moving_scrub(POD, lambda t: pod_at(t if t != skip_at else t - 0.001)
 song_times = [0, CLICK_PLAY + LAG] + [CLICK_PLAY + LAG + i for i in range(1, 8)] + [T]
 SONG_SCRUB = moving_scrub(SONG, song_at, song_times)
 
+# The drawer comes in from the bar's side and fades; like bar-anchor's
+# motion, nothing is drawn scaled.
 spring = anim("transform", [
-    (0, "translateY(26px) scale(.06)"), (OPEN - 0.01, "translateY(26px) scale(.06)"),
-    (OPEN + 0.10, "translateY(14px) scale(.5)"), (OPEN + 0.20, "translateY(4px) scale(.9)"),
-    (OPEN + 0.30, "translateY(-1px) scale(1.035)"), (OPEN + 0.42, "translateY(0) scale(.988)"),
-    (OPEN + 0.56, "scale(1.006)"), (OPEN + 0.72, "scale(1)"), (CLICK_OUT + 0.08, "scale(1)"),
-    (CLOSED, "translateY(14px) scale(.4)"), (T, "translateY(14px) scale(.4)"),
+    (0, "translateY(26px)"), (OPEN - 0.01, "translateY(26px)"),
+    (OPEN + 0.10, "translateY(14px)"), (OPEN + 0.20, "translateY(4px)"),
+    (OPEN + 0.30, "translateY(-1px)"), (OPEN + 0.42, "translateY(0)"),
+    (CLICK_OUT + 0.08, "translateY(0)"),
+    (CLOSED, "translateY(14px)"), (T, "translateY(14px)"),
 ])
 show = anim("opacity", [(0, 0), (OPEN - 0.01, 0), (OPEN + 0.12, 0.85), (OPEN + 0.2, 1), (CLICK_OUT + 0.08, 1), (CLOSED, 0), (T, 0)])
 add(f'<g {style(spring, show, extra=f"transform-origin:{COVER_X:.1f}px {BAR_Y}px")}><g transform="translate({DX:.1f},{DY:.1f})">')

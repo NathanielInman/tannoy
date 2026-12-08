@@ -15,8 +15,6 @@ mod cover;
 mod drawer;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-mod theme;
 
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {

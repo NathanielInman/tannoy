@@ -17,11 +17,11 @@ this is the spec.
    over the media keys.
 3. **Private by default.** Do not disturb and screen shares hide the title
    and the cover everywhere they would show on screen.
-4. **Zero setup.** Every MPRIS player is found on its own; the theme comes
-   from the bar.
+4. **Zero setup.** Every MPRIS player is found on its own, and the drawer
+   has the look every drawer in the suite shares.
 5. **Hands off.** Tannoy reads other programs (players, the notification
    daemon, Hyprland,
-   waybar's stylesheet) and changes none of them except through the player
+   waybar's config) and changes none of them except through the player
    controls the user presses. One exception: while the drawer is open it has
    three mouse binds in Hyprland (see Anchoring), which go when it closes.
 
@@ -61,7 +61,7 @@ flowchart LR
 | What | Where | Override |
 |---|---|---|
 | Config | `~/.config/tannoy/config.toml` | `TANNOY_CONFIG_DIR` |
-| User stylesheet | `~/.config/tannoy/style.css` | `TANNOY_CONFIG_DIR` |
+| User stylesheet | `~/.config/tannoy/style.css` (and `~/.config/bar-anchor/style.css` for every drawer) | `TANNOY_CONFIG_DIR` |
 | Picked player | `$XDG_STATE_HOME/tannoy/state.json` | `TANNOY_STATE_DIR` |
 | Logs | `$XDG_STATE_HOME/tannoy/daemon.log`, `board.log` (over 1 MB, moved to `.1` when next opened) | `TANNOY_STATE_DIR` |
 | Cover cache | `$XDG_CACHE_HOME/tannoy/art/` | `TANNOY_CACHE_DIR` |
@@ -446,18 +446,20 @@ compositor from `HYPRLAND_INSTANCE_SIGNATURE`, `NIRI_SOCKET` or `SWAYSOCK`):
 `docs/research/compositor-anchoring.md` has the sources, and a probe that
 could find the exact icon on both.
 
-## Theme
+## Look
 
-With `theme.from = "waybar"` the drawer reads waybar's `style.css` the way
-Roundhouse does: the font on `*` or `window#waybar`, the bar's background
-and text colors, the first module border color, the first `:hover`
-background and every `@define-color`. Only the RGB of the bar background is
-used and the alpha is forced to 1 (the panel itself is 0.97), so a
-transparent floating bar still gives an opaque drawer. `accent` or `frost`
-becomes the accent; `green`, `yellow` and `red` become the playing, hidden
-and error colors. Layers, lowest first: the built-in `style.css`, the
-bar-derived tokens, `~/.config/tannoy/style.css`. The drawer watches all
-three and the config.
+The drawer has the look every drawer in the suite shares
+(`bar_anchor::look`): its palette as `@ba_` CSS tokens and a base
+stylesheet for the panel, header, notice line, footer, section labels and
+scrollbars. It does not follow waybar's colors or font. Tannoy's own
+`style.css` styles only its own widgets (the cover, the scrub bar, the
+controls, the cards and the player chips) and uses the tokens: the lamp is
+`go` while playing, `frost` while paused, `caution` while hidden and `idle`
+with nothing playing. Layers, lowest first: the tokens and the base,
+Tannoy's `style.css`, `theme.font`, then `~/.config/bar-anchor/style.css`
+(every drawer) and `~/.config/tannoy/style.css` (this one). The two
+override files are read when the drawer starts; the drawer watches the
+config, and a new `theme.font` applies at once.
 
 ## Output device
 
@@ -557,9 +559,7 @@ are microseconds, times are Unix seconds.
 | `drawer.skip` | `15` | Seconds the podcast buttons jump |
 | `drawer.skips` | `"auto"` | Skip buttons: `auto` (podcasts), `always`, `never` |
 | `output.command` | `"~/.config/waybar/scripts/audio-switch.sh output"` | Run by the Change button; empty hides it |
-| `theme.from` | `"waybar"` | `waybar` or `none` |
-| `theme.accent` | none | Overrides the accent color |
-| `theme.font` | none | Overrides the font family |
+| `theme.font` | none | The drawer's font family; none keeps the suite's |
 
 Unknown keys are errors, and so is a file that cannot be read: the drawer and
 `tannoy doctor` say what is wrong, and the last config that parsed stays in

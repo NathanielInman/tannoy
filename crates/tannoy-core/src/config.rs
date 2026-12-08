@@ -159,12 +159,14 @@ impl Default for OutputConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
-    /// `waybar` reads the bar's style.css for font and colors; `none` uses
-    /// the built-in theme.
+    /// Ignored. The drawer once took its colors and font from waybar's
+    /// style.css (`waybar`) or kept its own (`none`); it has the suite's
+    /// look now. Still read so an old config keeps parsing.
     pub from: String,
-    /// Overrides the accent color (scrub bar, picked player).
+    /// Ignored, for the same reason: recolor the drawer in
+    /// `~/.config/tannoy/style.css` instead.
     pub accent: Option<String>,
-    /// Overrides the font family.
+    /// The drawer's font family; none keeps the suite's.
     pub font: Option<String>,
 }
 

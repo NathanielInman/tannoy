@@ -22,8 +22,8 @@ pub enum Msg {
     Event(Event),
     /// The daemon went away (a crash, a restart).
     Disconnected,
-    /// A watched stylesheet or the config changed.
-    Restyle,
+    /// The config changed.
+    ConfigChanged,
     /// The default output device, read off the main thread.
     Sink(Option<Sink>),
     /// A command the user gave failed ("Chrome has no next track").
@@ -52,6 +52,9 @@ fn skip_glyphs(secs: u32) -> (String, String) {
         n => (format!("\u{f045f} {n}"), format!("{n} \u{f0211}")),
     }
 }
+
+/// Tannoy's own widgets, over bar-anchor's look.
+const APP_CSS: &str = include_str!("style.css");
 
 /// How long after a drag the scrub bar ignores the daemon's position, so
 /// it does not jump back before the player catches up.
@@ -105,19 +108,30 @@ fn send_with(tx: &async_channel::Sender<Msg>, req: Request) {
 /// How long a command's error stays in the notice line.
 const ERROR_FOR: Duration = Duration::from_secs(4);
 
-fn set_on(w: &impl IsA<gtk::Widget>, on: bool) {
+fn set_active(w: &impl IsA<gtk::Widget>, on: bool) {
     if on {
-        w.add_css_class("on");
+        w.add_css_class("active");
     } else {
-        w.remove_css_class("on");
+        w.remove_css_class("active");
+    }
+}
+
+/// The lamp's color for a state: playing is go, paused is frost, hidden is
+/// a heads up, and nothing playing is idle.
+fn tone(state: &str) -> &'static str {
+    match state {
+        "playing" => "go",
+        "paused" => "frost",
+        "hidden" => "caution",
+        _ => "idle",
     }
 }
 
 fn set_state_class(w: &impl IsA<gtk::Widget>, state: &str) {
-    for c in ["playing", "paused", "hidden", "idle"] {
+    for c in ["go", "frost", "caution", "idle"] {
         w.remove_css_class(c);
     }
-    w.add_css_class(state);
+    w.add_css_class(tone(state));
 }
 
 /// Reads the default sink with wpctl. Runs on a helper thread.
@@ -222,6 +236,7 @@ impl Board {
         let chip = label("idle", &["chip", "idle"]);
         chip.set_valign(gtk::Align::Center);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        header.add_css_class("header");
         header.append(&lamp);
         header.append(&who);
         header.append(&chip);
@@ -278,6 +293,7 @@ impl Board {
         times.append(&pos);
         times.append(&len);
         let track = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        track.add_css_class("track");
         track.append(&top);
         track.append(&scale);
         track.append(&times);
@@ -287,10 +303,10 @@ impl Board {
         hidden.add_css_class("card");
         hidden.add_css_class("hidden");
         let hrow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let hl = label("HIDDEN", &["t-label", "head"]);
+        let hl = label("HIDDEN", &["section", "head"]);
         hl.set_hexpand(true);
         hrow.append(&hl);
-        let hidden_why = label("DO NOT DISTURB IS ON", &["t-label"]);
+        let hidden_why = label("DO NOT DISTURB IS ON", &["section"]);
         hrow.append(&hidden_why);
         hidden.append(&hrow);
         let htext = label(
@@ -343,9 +359,9 @@ impl Board {
 
         // ---- players
         let prow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let players_label = label("PLAYERS", &["t-label"]);
+        let players_label = label("PLAYERS", &["section"]);
         players_label.set_hexpand(true);
-        let players_aside = label("", &["t-label"]);
+        let players_aside = label("", &["section"]);
         prow.append(&players_label);
         prow.append(&players_aside);
         let players = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -357,14 +373,14 @@ impl Board {
         // ---- output
         let out_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
         out_card.add_css_class("card");
-        out_card.append(&label("OUTPUT", &["t-label"]));
+        out_card.append(&label("OUTPUT", &["section"]));
         let orow = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let out_icon = label(SPEAKER, &["output-icon"]);
         let out_name = label("", &[]);
         out_name.set_hexpand(true);
         out_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let out_btn = gtk::Button::with_label("Change");
-        out_btn.add_css_class("change");
+        out_btn.add_css_class("flat-chip");
         out_btn.set_focus_on_click(false);
         out_btn.set_valign(gtk::Align::Center);
         orow.append(&out_icon);
@@ -374,7 +390,7 @@ impl Board {
 
         let foot = label(
             "Space play/pause \u{b7} \u{2190}/\u{2192} seek \u{b7} Esc close",
-            &["foot"],
+            &["footer"],
         );
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -397,7 +413,14 @@ impl Board {
                 ..Options::new("tannoy", "Tannoy")
             },
         );
-        drawer.window().add_css_class("tannoy");
+        // The suite's look; the drawer no longer follows the bar's.
+        bar_anchor::look::install(
+            drawer.window(),
+            "tannoy",
+            APP_CSS,
+            Some(tannoy_core::paths::style_file()),
+        );
+        bar_anchor::look::set_font(cfg.theme.font.as_deref());
         let d = Rc::new(Board {
             drawer,
             tx,
@@ -582,13 +605,13 @@ impl Board {
             // Its mouse binds are Hyprland's, not this process's: exit gives
             // them back first, or they would outlive it.
             Msg::Event(Event::Quit) => self.drawer.exit(0),
-            Msg::Restyle => {
-                crate::linux::apply_styles();
+            Msg::ConfigChanged => {
                 let cfg = match Config::load() {
                     (cfg, None) => cfg,
                     // The notice says so; the last good one stays.
                     _ => self.cfg.borrow().clone(),
                 };
+                bar_anchor::look::set_font(cfg.theme.font.as_deref());
                 self.drawer
                     .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
                 let (b, f) = skip_glyphs(cfg.drawer.skip);
@@ -641,7 +664,7 @@ impl Board {
                 self.notice.set_label(&e);
             }
             (None, Some(e)) => {
-                self.notice.remove_css_class("error");
+                self.notice.add_css_class("error");
                 self.notice
                     .set_label(&format!("Config problem, not applied: {e}"));
             }
@@ -921,7 +944,7 @@ impl Board {
             "Shuffle is off"
         };
         describe(&self.shuffle, tip);
-        set_on(&self.shuffle, on);
+        set_active(&self.shuffle, on);
         self.repeat.set_visible(p.loop_status.is_some());
         let (glyph, tip, on) = match p.loop_status.as_deref() {
             Some("Playlist") => (REPEAT, "Repeating the playlist", true),
@@ -930,7 +953,7 @@ impl Board {
         };
         self.repeat.set_label(glyph);
         describe(&self.repeat, tip);
-        set_on(&self.repeat, on);
+        set_active(&self.repeat, on);
     }
 
     fn render_players(&self, s: &Snapshot) {
@@ -961,7 +984,7 @@ impl Board {
             let tx = self.tx.clone();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             if let Some(state) = dot {
-                row.append(&label("\u{25cf}", &["dot", state]));
+                row.append(&label("\u{25cf}", &["dot", "lamp", tone(state)]));
             }
             row.append(&label(text, &[]));
             let b = gtk::Button::new();
@@ -969,7 +992,7 @@ impl Board {
             b.set_focus_on_click(false);
             describe(&b, tip);
             if on {
-                b.add_css_class("on");
+                b.add_css_class("active");
             }
             b.connect_clicked(move |_| send_with(&tx, req.clone()));
             b

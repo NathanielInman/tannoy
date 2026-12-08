@@ -37,7 +37,7 @@ gtk4-layer-shell; `.github/scripts/gtk4-layer-shell.sh` is how CI gets it.
 
 Parsers are pure functions over plain data and are tested against real
 samples in `crates/tannoy-core/fixtures/` (busctl `GetAll` dumps, a busctl
-monitor captures of swaync, dunst and mako, wpctl output, waybar CSS). D-Bus values become
+monitor captures of swaync, dunst and mako, wpctl output). D-Bus values become
 `MValue`s in `dbus.rs`; everything after that is testable without a bus.
 Add a recorded sample when you touch a parser.
 

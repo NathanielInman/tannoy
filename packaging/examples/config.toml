@@ -40,6 +40,4 @@ skips = "auto"                # "auto" (podcasts), "always" or "never"
 command = "~/.config/waybar/scripts/audio-switch.sh output"  # run by the Change button; "" hides it
 
 [theme]
-from = "waybar"               # or "none" for the built-in theme
-# accent = "#88c0d0"
-# font = "JetBrains Mono"
+# font = "JetBrains Mono"     # the drawer's font; colors are in style.css

@@ -58,8 +58,8 @@ script is what Tannoy replaces.
   ([what it can't see](#screen-shares)).
 - **It opens from the icon you clicked.** The drawer springs out of the bar
   on whichever monitor you clicked, using the same anchoring code as
-  Roundhouse and Switchyard, and it takes its font and colors from your
-  waybar `style.css`.
+  Roundhouse and Switchyard, and it has the same look as every other drawer
+  in the suite.
 
 ## What's in the drawer
 
@@ -295,17 +295,17 @@ skips = "auto"         # "auto" (podcasts), "always" or "never"
 command = "~/.config/waybar/scripts/audio-switch.sh output"   # "" hides the button
 
 [theme]
-from = "waybar"        # or "none" for the built-in theme
-# accent = "#88c0d0"
-# font = "JetBrains Mono"
+# font = "JetBrains Mono"   # the drawer's font; colors are in style.css
 ```
 
 A typo in the config leaves the last good one in use (the defaults, when there
 was none) and the drawer says what is wrong at the top. The default
-`output.command` is a script of mine: without it the button does not show. `~/.config/tannoy/style.css` overrides any part of the
-look; redefining one of the `@define-color tn_*` tokens in
-[style.css](crates/tannoy-board/src/style.css) recolors everything that uses
-it.
+`output.command` is a script of mine: without it the button does not show. `~/.config/bar-anchor/style.css` restyles every drawer in the suite and
+`~/.config/tannoy/style.css` this one, read when the drawer starts;
+redefining one of bar-anchor's `@define-color ba_*` tokens there (`ba_accent`,
+`ba_go`, `ba_panel`, ...) recolors everything that uses it.
+[style.css](crates/tannoy-board/src/style.css) has the classes of Tannoy's
+own widgets.
 
 ## Siblings
 
