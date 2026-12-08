@@ -587,4 +587,7 @@ not exist yet, the daemon waits for it to be created.
 
 These come before whatever has the focus, so the arrows always seek 5 seconds
 and Space always plays or pauses; <kbd>Tab</kbd> and <kbd>Enter</kbd> reach
-the buttons.
+the buttons. They follow the keyboard every drawer in the suite shares
+(`bar_anchor::keys`): Esc closes, the letters and Space never fire with
+Ctrl, Alt, Super, Meta or Hyper held and act once per press (holding one does
+not repeat it), and the arrows repeat while held.

@@ -362,7 +362,11 @@ def draw_drawer(s, scrub=None):
     spots["change"] = (bx, y + 30, w, 21)
     y += OUTPUT_H + GAP
 
-    o.append(tx(P, y + 10, "Space play/pause · ←/→ seek · Esc close", 10.5, DIM))
+    # The footer (bar-anchor's): a rule above, the keys a step brighter.
+    o.append(f'<line x1="{P}" y1="{y - 5}" x2="{P + IW}" y2="{y - 5}" stroke="{PANEL_LINE}"/>')
+    keys = [("Space", " play/pause"), ("←/→", " seek"), ("Esc", " close")]
+    spans = " · ".join(f'<tspan fill="{FG}">{esc(k)}</tspan>{esc(w)}' for k, w in keys)
+    o.append(f'<text x="{P + 4}" y="{y + 10:.1f}" font-size="11" fill="{DIM}">{spans}</text>')
     return "".join(o), h, spots
 
 

@@ -5,7 +5,9 @@
 use crate::cover::Cover;
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
+use bar_anchor::keys::{self, Nav, NavKeys};
 use bar_anchor::link::Link;
+use bar_anchor::widgets::{self, Footer, Header, Notice, Tone, label, wrapped};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
@@ -61,15 +63,6 @@ const APP_CSS: &str = include_str!("style.css");
 /// it does not jump back before the player catches up.
 const SCRUB_HOLD: Duration = Duration::from_millis(1500);
 
-fn label(text: &str, classes: &[&str]) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.set_xalign(0.0);
-    for c in classes {
-        l.add_css_class(c);
-    }
-    l
-}
-
 fn glyph_button(text: &str, tip: &str) -> gtk::Button {
     let b = gtk::Button::with_label(text);
     b.set_focus_on_click(false);
@@ -112,20 +105,13 @@ fn set_active(w: &impl IsA<gtk::Widget>, on: bool) {
 
 /// The lamp's color for a state: playing is go, paused is frost, hidden is
 /// a heads up, and nothing playing is idle.
-fn tone(state: &str) -> &'static str {
+fn tone(state: &str) -> widgets::Status {
     match state {
-        "playing" => "go",
-        "paused" => "frost",
-        "hidden" => "caution",
-        _ => "idle",
+        "playing" => widgets::Status::Go,
+        "paused" => widgets::Status::Frost,
+        "hidden" => widgets::Status::Caution,
+        _ => widgets::Status::Idle,
     }
-}
-
-fn set_state_class(w: &impl IsA<gtk::Widget>, state: &str) {
-    for c in ["go", "frost", "caution", "idle"] {
-        w.remove_css_class(c);
-    }
-    w.add_css_class(tone(state));
 }
 
 /// Reads the default sink with wpctl. Runs on a helper thread.
@@ -159,13 +145,9 @@ pub struct Board {
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
 
-    lamp: gtk::Label,
-    sub: gtk::Label,
-    chip: gtk::Label,
-    notice: gtk::Label,
-    /// The last command error, shown over the config notice until it clears.
-    error: RefCell<Option<String>>,
-    error_timer: RefCell<Option<glib::SourceId>>,
+    header: Header,
+    /// A command's error for a few seconds, over a config problem.
+    notice: Notice,
 
     now: gtk::Stack,
     art_slot: gtk::Stack,
@@ -214,26 +196,9 @@ impl Board {
         let (cfg, _) = Config::load();
 
         // ---- header
-        let lamp = label("\u{25cf}", &["lamp", "idle"]);
-        lamp.set_valign(gtk::Align::Center);
-        let brand = label("TANNOY", &["brand"]);
-        let sub = label("", &["sub"]);
-        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        who.append(&brand);
-        who.append(&sub);
-        who.set_hexpand(true);
-        let chip = label("idle", &["chip", "idle"]);
-        chip.set_valign(gtk::Align::Center);
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        header.add_css_class("header");
-        header.append(&lamp);
-        header.append(&who);
-        header.append(&chip);
-
-        let notice = label("", &["notice"]);
-        notice.set_wrap(true);
-        notice.set_visible(false);
+        let header = Header::new("TANNOY");
+        header.set_tone(widgets::Status::Idle, "idle");
+        let notice = Notice::new();
 
         // ---- the track
         let art = Cover::new(112, 8.0);
@@ -250,11 +215,7 @@ impl Board {
         art_slot.set_vhomogeneous(true);
 
         let kind = label("", &["kind"]);
-        let title = label("", &["title"]);
-        title.set_wrap(true);
-        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        title.set_lines(3);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let title = wrapped("", &["title"], Some(3));
         let artist = label("", &["artist"]);
         artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let album = label("", &["album"]);
@@ -299,21 +260,21 @@ impl Board {
         let hidden_why = label("DO NOT DISTURB IS ON", &["section"]);
         hrow.append(&hidden_why);
         hidden.append(&hrow);
-        let htext = label(
+        let htext = wrapped(
             "The title and cover stay off the bar while do not disturb is on or the screen is shared. The controls still work.",
             &[],
+            None,
         );
-        htext.set_wrap(true);
         hidden.append(&htext);
 
         // ---- nothing playing
         let empty = gtk::Box::new(gtk::Orientation::Vertical, 6);
         empty.add_css_class("card");
-        let et = label(
+        let et = wrapped(
             "Nothing is playing. Spotify, a browser tab or any MPRIS player shows up here as soon as it starts.",
             &[],
+            None,
         );
-        et.set_wrap(true);
         empty.append(&et);
 
         let now = gtk::Stack::new();
@@ -378,20 +339,22 @@ impl Board {
         orow.append(&out_btn);
         out_card.append(&orow);
 
-        let foot = label(
-            "Space play/pause \u{b7} \u{2190}/\u{2192} seek \u{b7} Esc close",
-            &["footer"],
-        );
+        let foot = Footer::new();
+        foot.set_hints(&[
+            ("Space", "play/pause"),
+            ("\u{2190}/\u{2192}", "seek"),
+            ("Esc", "close"),
+        ]);
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
         panel.add_css_class("panel");
-        panel.append(&header);
-        panel.append(&notice);
+        panel.append(&header.root);
+        panel.append(notice.widget());
         panel.append(&now);
         panel.append(&controls);
         panel.append(&pbox);
         panel.append(&out_card);
-        panel.append(&foot);
+        panel.append(foot.widget());
 
         let drawer = Drawer::new(
             app,
@@ -416,12 +379,8 @@ impl Board {
             tx,
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
-            lamp,
-            sub,
-            chip,
+            header,
             notice,
-            error: RefCell::new(None),
-            error_timer: RefCell::new(None),
             now,
             art_slot,
             art,
@@ -529,21 +488,13 @@ impl Board {
             });
         }
         {
-            let keys = gtk::EventControllerKey::new();
             // Before the focused widget: the scrub bar would take the arrows
             // and a button would take Space. Tab and Enter still reach them.
-            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
             let w = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, key, _, mods| {
-                let chord = gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK;
-                match w.upgrade() {
-                    Some(d) if !mods.intersects(chord) => d.key(key),
-                    _ => glib::Propagation::Proceed,
-                }
+            keys::attach(self.drawer.window(), move |press| match w.upgrade() {
+                Some(d) => d.key(press),
+                None => glib::Propagation::Proceed,
             });
-            self.drawer.window().add_controller(keys);
         }
     }
 
@@ -618,51 +569,31 @@ impl Board {
     }
 
     /// Shows a command's error for a few seconds.
-    fn flash_error(self: &Rc<Self>, text: String) {
-        *self.error.borrow_mut() = Some(text);
-        if let Some(id) = self.error_timer.borrow_mut().take() {
-            id.remove();
-        }
-        let w = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(ERROR_FOR, move || {
-            let Some(d) = w.upgrade() else { return };
-            d.error_timer.borrow_mut().take();
-            d.error.borrow_mut().take();
-            d.render_notice();
-        });
-        *self.error_timer.borrow_mut() = Some(id);
-        self.render_notice();
+    fn flash_error(&self, text: String) {
+        self.notice.flash(&text, Tone::Error, ERROR_FOR);
     }
 
-    /// The notice line: a command's error while it lasts, else a broken
-    /// config, else nothing.
+    /// The notice line under a command's error: a broken config, else
+    /// nothing.
     fn render_notice(&self) {
         let config = self
             .snap
             .borrow()
             .as_ref()
-            .and_then(|s| s.config_error.clone());
-        let error = self.error.borrow().clone();
-        self.notice.set_visible(error.is_some() || config.is_some());
-        match (error, config) {
-            (Some(e), _) => {
-                self.notice.add_css_class("error");
-                self.notice.set_label(&e);
-            }
-            (None, Some(e)) => {
-                self.notice.add_css_class("error");
-                self.notice
-                    .set_label(&format!("Config problem, not applied: {e}"));
-            }
-            (None, None) => {}
-        }
+            .and_then(|s| s.config_error.clone())
+            .map(|e| format!("Config problem, not applied: {e}"));
+        self.notice
+            .set_standing(config.as_deref().map(|e| (e, Tone::Error)));
     }
 
-    fn key(self: &Rc<Self>, key: gdk::Key) -> glib::Propagation {
-        match key {
-            gdk::Key::Escape => {
-                self.drawer.close(Close::Escape);
-            }
+    /// Esc closes (bar-anchor's convention); the rest are Tannoy's own. The
+    /// letters and Space act once per press, the arrows repeat while held.
+    fn key(self: &Rc<Self>, press: keys::Press) -> glib::Propagation {
+        if press.nav(NavKeys::default()) == Some(Nav::Close) {
+            self.drawer.close(Close::Escape);
+            return glib::Propagation::Stop;
+        }
+        match press.key {
             gdk::Key::space | gdk::Key::k => self.send(Request::PlayPause),
             gdk::Key::Left | gdk::Key::j => self.send(Request::Seek { offset: -5.0 }),
             gdk::Key::Right | gdk::Key::l => self.send(Request::Seek { offset: 5.0 }),
@@ -781,7 +712,7 @@ impl Board {
     fn render(&self) {
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else {
-            self.sub.set_label("waiting for the daemon");
+            self.header.set_sub("waiting for the daemon");
             self.show_page("empty");
             self.controls.set_visible(false);
             return;
@@ -798,7 +729,7 @@ impl Board {
             1 => "1 player".to_string(),
             n => format!("{n} players"),
         };
-        self.sub.set_label(&match active {
+        self.header.set_sub(&match active {
             Some(p) => format!("{} \u{b7} {count}", p.name),
             None => count,
         });
@@ -812,14 +743,15 @@ impl Board {
                 Status::Stopped => "idle",
             },
         };
-        set_state_class(&self.lamp, state);
-        set_state_class(&self.chip, state);
-        self.chip.set_label(match state {
-            "playing" => "playing",
-            "paused" => "paused",
-            "hidden" => "hidden",
-            _ => "idle",
-        });
+        self.header.set_tone(
+            tone(state),
+            match state {
+                "playing" => "playing",
+                "paused" => "paused",
+                "hidden" => "hidden",
+                _ => "idle",
+            },
+        );
 
         match active {
             None => {
@@ -961,14 +893,12 @@ impl Board {
             return;
         }
         *self.players_sig.borrow_mut() = sig;
-        while let Some(c) = self.players.first_child() {
-            self.players.remove(&c);
-        }
+        widgets::clear(&self.players);
         let chip = |text: &str, dot: Option<&str>, on: bool, req: Request, tip: &str| {
             let tx = self.tx.clone();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             if let Some(state) = dot {
-                row.append(&label("\u{25cf}", &["dot", "lamp", tone(state)]));
+                row.append(&label("\u{25cf}", &["dot", "lamp", tone(state).class()]));
             }
             row.append(&label(text, &[]));
             let b = gtk::Button::new();
