@@ -2,14 +2,11 @@
 //! players to pick from and the output device. While do not disturb or a
 //! screen share hides titles it says which and keeps only the controls.
 
-use crate::anim::{Motion, Spring};
 use crate::cover::Cover;
-use crate::stage::Stage;
 use bar_anchor::Anchor;
-use bar_anchor::outside::Outside;
+use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -108,14 +105,6 @@ fn send_with(tx: &async_channel::Sender<Msg>, req: Request) {
 /// How long a command's error stays in the notice line.
 const ERROR_FOR: Duration = Duration::from_secs(4);
 
-fn find_monitor(name: &str) -> Option<gdk::Monitor> {
-    let display = gdk::Display::default()?;
-    let list = display.monitors();
-    (0..list.n_items())
-        .filter_map(|i| list.item(i).and_downcast::<gdk::Monitor>())
-        .find(|m| m.connector().is_some_and(|c| c == name))
-}
-
 fn set_on(w: &impl IsA<gtk::Widget>, on: bool) {
     if on {
         w.add_css_class("on");
@@ -153,17 +142,12 @@ fn read_sink() -> Option<Sink> {
 }
 
 /// What a button does.
-type Action = Box<dyn Fn(&Rc<Drawer>)>;
+type Action = Box<dyn Fn(&Rc<Board>)>;
 
-pub struct Drawer {
-    window: gtk::ApplicationWindow,
-    /// Closes the drawer on an outside press, which still lands.
-    outside: Rc<Outside>,
+pub struct Board {
+    /// The window, its placement, the open motion and the click outside.
+    drawer: Rc<Drawer>,
     tx: async_channel::Sender<Msg>,
-    stage: Stage,
-    spring: Spring,
-    visible: Cell<bool>,
-    anchor: RefCell<Option<Anchor>>,
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
 
@@ -221,20 +205,9 @@ pub struct Drawer {
     reconnecting: Cell<bool>,
 }
 
-impl Drawer {
-    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Drawer> {
+impl Board {
+    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Board> {
         let (cfg, _) = Config::load();
-        let window = gtk::ApplicationWindow::new(app);
-        window.add_css_class("tannoy");
-        window.set_decorated(false);
-        window.set_title(Some("Tannoy"));
-        window.init_layer_shell();
-        window.set_layer(Layer::Overlay);
-        window.set_namespace(Some("tannoy"));
-        for e in [LsEdge::Top, LsEdge::Bottom, LsEdge::Left, LsEdge::Right] {
-            window.set_anchor(e, true);
-        }
-        window.set_exclusive_zone(0);
 
         // ---- header
         let lamp = label("\u{25cf}", &["lamp", "idle"]);
@@ -414,24 +387,20 @@ impl Drawer {
         panel.append(&out_card);
         panel.append(&foot);
 
-        let spring = Spring::new(&panel, Motion::PANEL);
-        let stage = Stage::new(
-            &spring,
-            cfg.drawer.width,
-            cfg.drawer.max_height,
-            cfg.drawer.gap,
+        let drawer = Drawer::new(
+            app,
+            &panel,
+            Options {
+                width: cfg.drawer.width,
+                max_height: cfg.drawer.max_height,
+                gap: cfg.drawer.gap,
+                ..Options::new("tannoy", "Tannoy")
+            },
         );
-        window.set_child(Some(&stage));
-
-        let outside = Outside::new(&window, "tannoy");
-        let d = Rc::new(Drawer {
-            window,
-            outside,
+        drawer.window().add_css_class("tannoy");
+        let d = Rc::new(Board {
+            drawer,
             tx,
-            stage,
-            spring,
-            visible: Cell::new(false),
-            anchor: RefCell::new(None),
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
             lamp,
@@ -496,28 +465,11 @@ impl Drawer {
             });
             self.art_slot.add_controller(click);
         }
-        {
-            let w = Rc::downgrade(self);
-            self.stage.connect_outside(move || {
-                if let Some(d) = w.upgrade() {
-                    d.hide();
-                }
-            });
-            let w = Rc::downgrade(self);
-            self.outside.connect(move || {
-                if let Some(d) = w.upgrade() {
-                    d.hide();
-                }
-            });
-            let w = Rc::downgrade(self);
-            self.stage.connect_placed(move |(x, y)| {
-                if let Some(d) = w.upgrade() {
-                    d.spring.set_origin(x, y);
-                    d.outside.placed(d.stage.rect());
-                }
-            });
-        }
-        let skip = |d: &Rc<Drawer>, sign: f64| {
+        // However it closes (a click outside, Esc, another drawer), the
+        // daemon stops reading positions for it.
+        self.drawer
+            .on_close(|_| send_quiet(Request::BoardVisible { visible: false }));
+        let skip = |d: &Rc<Board>, sign: f64| {
             let secs = d.cfg.borrow().drawer.skip as f64;
             d.send(Request::Seek {
                 offset: sign * secs,
@@ -571,7 +523,7 @@ impl Drawer {
                     _ => glib::Propagation::Proceed,
                 }
             });
-            self.window.add_controller(keys);
+            self.drawer.window().add_controller(keys);
         }
     }
 
@@ -586,7 +538,7 @@ impl Drawer {
             let Some(d) = w.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if d.visible.get() {
+            if d.drawer.is_open() {
                 d.tick();
                 return glib::ControlFlow::Continue;
             }
@@ -598,10 +550,12 @@ impl Drawer {
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
-            Msg::OtherDrawerOpened => self.hide(),
+            Msg::OtherDrawerOpened => {
+                self.drawer.close(Close::OtherDrawer);
+            }
             Msg::Event(Event::Snapshot { snapshot }) => {
                 *self.snap.borrow_mut() = Some(*snapshot);
-                if self.visible.get() {
+                if self.drawer.is_open() {
                     if self.reconnecting.get() {
                         send_quiet(Request::BoardVisible { visible: true });
                     }
@@ -612,27 +566,22 @@ impl Drawer {
             Msg::Disconnected => {
                 self.reconnecting.set(true);
                 self.snap.borrow_mut().take();
-                if self.visible.get() {
+                if self.drawer.is_open() {
                     self.render();
                 }
             }
             Msg::Event(Event::Show { anchor }) => self.show(anchor),
-            Msg::Event(Event::Toggle { anchor }) => {
-                if self.visible.get() {
-                    self.hide();
-                } else if !self.outside.swallow_toggle() {
-                    self.show(anchor);
-                }
-            }
+            Msg::Event(Event::Toggle { anchor }) => match self.drawer.toggle(true) {
+                ToggleAction::Hide => self.hide(),
+                ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
+                ToggleAction::Ignore => {}
+            },
             Msg::Event(Event::Hide) => self.hide(),
             // The daemon is restarting or was upgraded; it starts the new
             // drawer the next time one is asked for.
-            Msg::Event(Event::Quit) => {
-                // Its mouse binds are Hyprland's, not this process's: they
-                // would outlive it.
-                self.outside.shutdown();
-                std::process::exit(0)
-            }
+            // Its mouse binds are Hyprland's, not this process's: exit gives
+            // them back first, or they would outlive it.
+            Msg::Event(Event::Quit) => self.drawer.exit(0),
             Msg::Restyle => {
                 crate::linux::apply_styles();
                 let cfg = match Config::load() {
@@ -640,13 +589,13 @@ impl Drawer {
                     // The notice says so; the last good one stays.
                     _ => self.cfg.borrow().clone(),
                 };
-                self.stage
+                self.drawer
                     .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
                 let (b, f) = skip_glyphs(cfg.drawer.skip);
                 self.back.set_label(&b);
                 self.fwd.set_label(&f);
                 *self.cfg.borrow_mut() = cfg;
-                if self.visible.get() {
+                if self.drawer.is_open() {
                     self.render();
                 }
             }
@@ -702,7 +651,9 @@ impl Drawer {
 
     fn key(self: &Rc<Self>, key: gdk::Key) -> glib::Propagation {
         match key {
-            gdk::Key::Escape => self.hide(),
+            gdk::Key::Escape => {
+                self.drawer.close(Close::Escape);
+            }
             gdk::Key::space | gdk::Key::k => self.send(Request::PlayPause),
             gdk::Key::Left | gdk::Key::j => self.send(Request::Seek { offset: -5.0 }),
             gdk::Key::Right | gdk::Key::l => self.send(Request::Seek { offset: 5.0 }),
@@ -714,21 +665,7 @@ impl Drawer {
     }
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
-        self.outside.opened();
-        if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone())
-            && let Some(m) = find_monitor(&name)
-        {
-            self.window.set_monitor(Some(&m));
-        }
-        *self.anchor.borrow_mut() = anchor.clone();
-        self.stage.set_anchor(anchor);
-        let was_visible = self.visible.replace(true);
-        self.render();
-        self.window.set_visible(true);
-        self.window.present();
-        if !was_visible {
-            bar_anchor::drawers::opened("tannoy");
-            self.spring.play_in(0);
+        if self.drawer.open(anchor, |_| self.render()) == Opening::Fresh {
             self.start_ticking();
             send_quiet(Request::BoardVisible { visible: true });
             self.refresh_sink();
@@ -736,19 +673,7 @@ impl Drawer {
     }
 
     fn hide(self: &Rc<Self>) {
-        if !self.visible.replace(false) {
-            return;
-        }
-        self.outside.closing();
-        let w = Rc::downgrade(self);
-        self.spring.play_out(move || {
-            if let Some(d) = w.upgrade()
-                && !d.visible.get()
-            {
-                d.window.set_visible(false);
-            }
-        });
-        send_quiet(Request::BoardVisible { visible: false });
+        self.drawer.close(Close::Asked);
     }
 
     fn refresh_sink(&self) {

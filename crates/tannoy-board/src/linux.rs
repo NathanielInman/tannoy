@@ -1,7 +1,7 @@
 //! Startup: styles, the daemon subscription, and file watches that restyle
 //! the drawer when the bar's stylesheet or Tannoy's config changes.
 
-use crate::drawer::{Drawer, Msg};
+use crate::drawer::{Board, Msg};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::RefCell;
@@ -138,7 +138,7 @@ pub fn main() -> glib::ExitCode {
             .inspect_err(|e| eprintln!("tannoy-board: {e}"))
             .ok()
         };
-        let drawer = Drawer::new(app, tx.clone());
+        let drawer = Board::new(app, tx.clone());
         for path in [
             tannoy_core::waybar::style_path(),
             tannoy_core::paths::style_file(),

@@ -22,8 +22,9 @@ for whatever you change.
   and Spotify on macOS (`macos.rs`). Do not disturb, screen shares and the
   waybar signal are Linux only (`desktop.rs`). A new rule about what the
   daemon shows belongs in `state.rs` with a test, not here.
-- `tannoy-board`: the Linux GTK4 layer-shell drawer. `anim.rs` and
-  `stage.rs` came from Roundhouse's board.
+- `tannoy-board`: the Linux GTK4 layer-shell drawer. The window, its
+  placement next to the bar, the open motion and the click outside are
+  `bar_anchor::drawer`'s; this crate builds what is in the panel.
 
 ## Build and test
 

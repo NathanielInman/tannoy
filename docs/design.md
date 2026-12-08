@@ -411,8 +411,9 @@ As in Roundhouse: `tannoy toggle` asks Hyprland's IPC socket for the cursor,
 its monitor and the bar's layer surface (`bar.namespace`) while the cursor
 is still on the icon, and sends the `Anchor` with the request. The drawer
 covers the monitor with a transparent overlay surface, places the panel
-next to the bar centered on the click (`bar_anchor::place`), and scales it
-open from the click point. Under another compositor, or with `--center`, it
+next to the bar centered on the click (`bar_anchor::place`), and unfolds it
+from the click point, coming in from the bar's side (`bar_anchor::drawer`;
+nothing is drawn scaled). Under another compositor, or with `--center`, it
 opens centered.
 
 A click anywhere outside the panel, on any monitor, closes the drawer and
