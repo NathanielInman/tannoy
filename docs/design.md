@@ -515,7 +515,12 @@ bus, so a media key that starts the daemon still reaches a player.
 
 A `board` subscription receives `{"event":"snapshot","snapshot":{...}}` on
 every change, plus `{"event":"show",...}`, `{"event":"toggle",...}`,
-`{"event":"hide"}` and `{"event":"quit"}` (the drawer exits). A `bar` subscription receives waybar JSON lines, already
+`{"event":"hide"}` and `{"event":"quit"}` (the drawer exits). The drawer
+follows its subscription with `bar_anchor::link`: it skips a line it cannot
+read (a newer daemon's event) instead of dropping the link, tries again every
+0.8 s while the daemon is away, and says `board_visible` again when the link
+comes back with the drawer open. A quit event, SIGTERM and SIGINT all leave
+through `bar_anchor::drawer`, which gives the mouse binds back first. A `bar` subscription receives waybar JSON lines, already
 formatted, only when they change. Each subscriber has its own writer
 thread and a queue of 64 lines, so a reader that stops reading never holds
 up the daemon or the other subscribers; one that falls that far behind is

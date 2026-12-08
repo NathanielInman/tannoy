@@ -1277,6 +1277,7 @@ dependencies = [
  "bar-anchor",
  "gtk4",
  "gtk4-layer-shell",
+ "serde_json",
  "tannoy-core",
 ]
 

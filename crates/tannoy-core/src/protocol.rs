@@ -229,24 +229,22 @@ fn exchange(mut s: crate::transport::Stream, req: &Request) -> Result<Reply> {
     serde_json::from_str(&out).map_err(|e| anyhow!("bad reply from daemon: {e}"))
 }
 
-/// Subscribes and yields raw lines until the daemon goes away.
-pub fn subscribe_raw(kind: SubKind) -> Result<impl Iterator<Item = std::io::Result<String>>> {
-    let mut s = crate::transport::connect()?;
+/// The request that subscribes, as one line with its newline.
+pub fn subscribe_line(kind: SubKind) -> String {
     let mut line = serde_json::to_string(&Request::Subscribe {
         kind,
         version: Some(crate::version()),
-    })?;
+    })
+    .expect("a request always serializes");
     line.push('\n');
-    s.write_all(line.as_bytes())?;
-    Ok(BufReader::new(s).lines())
+    line
 }
 
-/// Subscribes and yields parsed events.
-pub fn subscribe(kind: SubKind) -> Result<impl Iterator<Item = Result<Event>>> {
-    Ok(subscribe_raw(kind)?.map(|l| {
-        let l = l?;
-        serde_json::from_str::<Event>(&l).map_err(|e| anyhow!("bad event: {e}"))
-    }))
+/// Subscribes and yields raw lines until the daemon goes away.
+pub fn subscribe_raw(kind: SubKind) -> Result<impl Iterator<Item = std::io::Result<String>>> {
+    let mut s = crate::transport::connect()?;
+    s.write_all(subscribe_line(kind).as_bytes())?;
+    Ok(BufReader::new(s).lines())
 }
 
 #[cfg(test)]

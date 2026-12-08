@@ -4,7 +4,8 @@
 
 use crate::cover::Cover;
 use bar_anchor::Anchor;
-use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
+use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
+use bar_anchor::link::Link;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
@@ -19,9 +20,9 @@ use tannoy_core::text::clock;
 pub enum Msg {
     /// Another app's drawer opened: close this one.
     OtherDrawerOpened,
-    Event(Event),
-    /// The daemon went away (a crash, a restart).
-    Disconnected,
+    /// The daemon's subscription: up again, an event, or gone (a crash, a
+    /// restart).
+    Link(Link<Event>),
     /// The config changed.
     ConfigChanged,
     /// The default output device, read off the main thread.
@@ -81,13 +82,6 @@ fn describe(w: &impl IsA<gtk::Widget>, tip: &str) {
     w.set_tooltip_text(Some(tip));
     w.upcast_ref::<gtk::Widget>()
         .update_property(&[gtk::accessible::Property::Label(tip)]);
-}
-
-/// Sends a request the drawer does not need an answer to.
-fn send_quiet(req: Request) {
-    std::thread::spawn(move || {
-        let _ = tannoy_core::protocol::request(&req);
-    });
 }
 
 /// Sends a command the user gave, and reports its error back to the drawer
@@ -213,10 +207,6 @@ pub struct Board {
     out_btn: gtk::Button,
     /// Why the hidden card shows: do not disturb or a screen share.
     hidden_why: gtk::Label,
-    /// Moves the position between the daemon's readings, while open.
-    ticking: RefCell<Option<glib::SourceId>>,
-    /// The daemon was away: tell the next one the drawer is open.
-    reconnecting: Cell<bool>,
 }
 
 impl Board {
@@ -464,8 +454,6 @@ impl Board {
             out_name,
             out_btn,
             hidden_why,
-            ticking: RefCell::new(None),
-            reconnecting: Cell::new(false),
         });
         d.connect();
         d
@@ -488,10 +476,19 @@ impl Board {
             });
             self.art_slot.add_controller(click);
         }
-        // However it closes (a click outside, Esc, another drawer), the
-        // daemon stops reading positions for it.
-        self.drawer
-            .on_close(|_| send_quiet(Request::BoardVisible { visible: false }));
+        // The daemon reads positions only while the drawer is open, so it
+        // hears each open and close, and again after it comes back.
+        self.drawer.set_presence(Presence::new(|open| {
+            let _ = tannoy_core::protocol::request(&Request::BoardVisible { visible: open });
+        }));
+        // Moves the position between the daemon's readings. Closed, nothing
+        // wakes up.
+        let w = Rc::downgrade(self);
+        self.drawer.every(Duration::from_millis(250), move || {
+            if let Some(d) = w.upgrade() {
+                d.tick();
+            }
+        });
         let skip = |d: &Rc<Board>, sign: f64| {
             let secs = d.cfg.borrow().drawer.skip as f64;
             d.send(Request::Seek {
@@ -550,25 +547,10 @@ impl Board {
         }
     }
 
-    /// Moves the position between the daemon's readings while the drawer is
-    /// open. Closed, nothing wakes up.
-    fn start_ticking(self: &Rc<Self>) {
-        if self.ticking.borrow().is_some() {
-            return;
-        }
-        let w = Rc::downgrade(self);
-        let id = glib::timeout_add_local(Duration::from_millis(250), move || {
-            let Some(d) = w.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if d.drawer.is_open() {
-                d.tick();
-                return glib::ControlFlow::Continue;
-            }
-            d.ticking.borrow_mut().take();
-            glib::ControlFlow::Break
-        });
-        *self.ticking.borrow_mut() = Some(id);
+    /// What everything that must work on the way out (a SIGTERM) needs:
+    /// the drawer, which gives the mouse binds back.
+    pub fn drawer(&self) -> &Rc<Drawer> {
+        &self.drawer
     }
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
@@ -576,35 +558,16 @@ impl Board {
             Msg::OtherDrawerOpened => {
                 self.drawer.close(Close::OtherDrawer);
             }
-            Msg::Event(Event::Snapshot { snapshot }) => {
-                *self.snap.borrow_mut() = Some(*snapshot);
-                if self.drawer.is_open() {
-                    if self.reconnecting.get() {
-                        send_quiet(Request::BoardVisible { visible: true });
-                    }
-                    self.render();
-                }
-                self.reconnecting.set(false);
-            }
-            Msg::Disconnected => {
-                self.reconnecting.set(true);
+            // A daemon that just came back thinks the drawer is closed.
+            Msg::Link(Link::Up) => self.drawer.reconnected(),
+            Msg::Link(Link::Down) => {
+                // Nothing says what may be shown until the next snapshot.
                 self.snap.borrow_mut().take();
                 if self.drawer.is_open() {
                     self.render();
                 }
             }
-            Msg::Event(Event::Show { anchor }) => self.show(anchor),
-            Msg::Event(Event::Toggle { anchor }) => match self.drawer.toggle(true) {
-                ToggleAction::Hide => self.hide(),
-                ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
-                ToggleAction::Ignore => {}
-            },
-            Msg::Event(Event::Hide) => self.hide(),
-            // The daemon is restarting or was upgraded; it starts the new
-            // drawer the next time one is asked for.
-            // Its mouse binds are Hyprland's, not this process's: exit gives
-            // them back first, or they would outlive it.
-            Msg::Event(Event::Quit) => self.drawer.exit(0),
+            Msg::Link(Link::Event(e)) => self.event(e),
             Msg::ConfigChanged => {
                 let cfg = match Config::load() {
                     (cfg, None) => cfg,
@@ -624,6 +587,29 @@ impl Board {
             }
             Msg::Sink(sink) => self.render_sink(sink),
             Msg::Error(e) => self.flash_error(e),
+        }
+    }
+
+    fn event(self: &Rc<Self>, e: Event) {
+        match e {
+            Event::Snapshot { snapshot } => {
+                *self.snap.borrow_mut() = Some(*snapshot);
+                if self.drawer.is_open() {
+                    self.render();
+                }
+            }
+            Event::Show { anchor } => self.show(anchor),
+            Event::Toggle { anchor } => match self.drawer.toggle(true) {
+                ToggleAction::Hide => self.hide(),
+                ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
+                ToggleAction::Ignore => {}
+            },
+            Event::Hide => self.hide(),
+            // The daemon is restarting or was upgraded; it starts the new
+            // drawer the next time one is asked for. Its mouse binds are
+            // Hyprland's, not this process's: exit gives them back first, or
+            // they would outlive it.
+            Event::Quit => self.drawer.exit(0),
         }
     }
 
@@ -689,8 +675,6 @@ impl Board {
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
         if self.drawer.open(anchor, |_| self.render()) == Opening::Fresh {
-            self.start_ticking();
-            send_quiet(Request::BoardVisible { visible: true });
             self.refresh_sink();
         }
     }
