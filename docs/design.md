@@ -457,9 +457,9 @@ controls, the cards and the player chips) and uses the tokens: the lamp is
 `go` while playing, `frost` while paused, `caution` while hidden and `idle`
 with nothing playing. Layers, lowest first: the tokens and the base,
 Tannoy's `style.css`, `theme.font`, then `~/.config/bar-anchor/style.css`
-(every drawer) and `~/.config/tannoy/style.css` (this one). The two
-override files are read when the drawer starts; the drawer watches the
-config, and a new `theme.font` applies at once.
+(every drawer) and `~/.config/tannoy/style.css` (this one). An edit to
+either override file applies at once (`bar_anchor::look` watches them), and
+so does a new `theme.font` (the drawer watches the config).
 
 ## Output device
 

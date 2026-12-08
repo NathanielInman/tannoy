@@ -301,7 +301,7 @@ command = "~/.config/waybar/scripts/audio-switch.sh output"   # "" hides the but
 A typo in the config leaves the last good one in use (the defaults, when there
 was none) and the drawer says what is wrong at the top. The default
 `output.command` is a script of mine: without it the button does not show. `~/.config/bar-anchor/style.css` restyles every drawer in the suite and
-`~/.config/tannoy/style.css` this one, read when the drawer starts;
+`~/.config/tannoy/style.css` this one, and an edit to either shows at once;
 redefining one of bar-anchor's `@define-color ba_*` tokens there (`ba_accent`,
 `ba_go`, `ba_panel`, ...) recolors everything that uses it.
 [style.css](crates/tannoy-board/src/style.css) has the classes of Tannoy's
