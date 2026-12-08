@@ -50,3 +50,4 @@ jobs:
       bins: tannoy tannoy-board
       build-args: -p tannoy -p tannoy-board
       include: packaging/completions packaging/man packaging/systemd packaging/examples
+      notes-file: docs/releases/{version}.md

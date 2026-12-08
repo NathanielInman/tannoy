@@ -36,6 +36,10 @@ licenses, bans, sources); an ignored advisory needs a reason there. The drawer n
 gtk4-layer-shell; CI gets it from bar-anchor's `gtk4-layer-shell` action, and
 releases go through bar-anchor's shared release workflow
 (`.github/workflows/release.yml` calls it after the tests and `tools/e2e.sh`).
+A release is a `build: X.Y.Z` commit (the workspace version and the lock)
+with its notes in `docs/releases/X.Y.Z.md`, written for users, then the tag
+`vX.Y.Z`; the release fails without the notes. `packaging/aur/README.md` has
+the AUR bump that follows.
 `.githooks/pre-push` is a verbatim copy of bar-anchor's `tools/pre-push`:
 change it there and copy it back.
 
