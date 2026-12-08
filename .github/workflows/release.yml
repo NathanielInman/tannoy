@@ -11,12 +11,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The tag names the version the binaries report, and what it tags works.
+  # The tag names the version the binaries report, and what it tags works:
+  # the tests and the end to end run come before anything is built to ship.
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: The tag is the version
@@ -29,7 +28,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Libraries
-        run: .github/scripts/gtk4-layer-shell.sh
+        timeout-minutes: 15
+        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.0
       - name: Test
         run: cargo test --workspace --locked
       - name: End to end
@@ -38,66 +38,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends dbus python3-gi gir1.2-glib-2.0 jq
           PYTHON=/usr/bin/python3 tools/e2e.sh target/debug/tannoy
 
-  build:
-    needs: check
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Libraries
-        run: .github/scripts/gtk4-layer-shell.sh
-      - name: Build
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/aarch64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
-        run: cargo build --release --locked --target ${{ matrix.target }} -p tannoy -p tannoy-board
-      - name: Package
-        run: |
-          mkdir dist
-          for b in tannoy tannoy-board; do cp "target/${{ matrix.target }}/release/$b" dist/; done
-          cp README.md LICENSE dist/
-          cp -r packaging/completions packaging/man packaging/systemd packaging/examples dist/
-          tar -czf "tannoy-${{ matrix.target }}.tar.gz" -C dist .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tannoy-${{ matrix.target }}
-          path: tannoy-${{ matrix.target }}.tar.gz
-
+  # Build, package, checksum and publish: the release every drawer app
+  # shares. The AUR packages are bumped by hand (packaging/aur/bump.sh).
   release:
-    needs: build
-    runs-on: ubuntu-24.04
-    # Only this job writes, and it runs no third-party action.
+    needs: check
+    uses: NathanielInman/bar-anchor/.github/workflows/release.yml@v0.4.0
     permissions:
       contents: write
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Checksums
-        run: |
-          cd artifacts
-          sha256sum tannoy-* > SHA256SUMS
-          cat SHA256SUMS
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" artifacts/* \
-            --title "Tannoy ${GITHUB_REF_NAME#v}" \
-            --generate-notes \
-            --verify-tag
+    with:
+      name: tannoy
+      bins: tannoy tannoy-board
+      build-args: -p tannoy -p tannoy-board
+      include: packaging/completions packaging/man packaging/systemd packaging/examples

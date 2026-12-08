@@ -33,7 +33,11 @@ for whatever you change.
 (the real daemon, bar and CLI against fake players on a private bus; CI
 runs it too). CI also runs `cargo deny check` (`deny.toml`: advisories,
 licenses, bans, sources); an ignored advisory needs a reason there. The drawer needs
-gtk4-layer-shell; `.github/scripts/gtk4-layer-shell.sh` is how CI gets it.
+gtk4-layer-shell; CI gets it from bar-anchor's `gtk4-layer-shell` action, and
+releases go through bar-anchor's shared release workflow
+(`.github/workflows/release.yml` calls it after the tests and `tools/e2e.sh`).
+`.githooks/pre-push` is a verbatim copy of bar-anchor's `tools/pre-push`:
+change it there and copy it back.
 
 Parsers are pure functions over plain data and are tested against real
 samples in `crates/tannoy-core/fixtures/` (busctl `GetAll` dumps, a busctl
