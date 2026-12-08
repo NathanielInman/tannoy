@@ -1,6 +1,6 @@
 pkgbase = tannoy-bin
 	pkgdesc = Now playing for waybar: every MPRIS player, cover art in the bar and a drawer that opens from the icon
-	pkgver = 0.2.0
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/NathanielInman/tannoy
 	arch = x86_64
@@ -17,9 +17,9 @@ pkgbase = tannoy-bin
 	optdepends = wireplumber: show the output device in the drawer (wpctl)
 	provides = tannoy
 	conflicts = tannoy
-	source_x86_64 = tannoy-0.2.0-x86_64.tar.gz::https://github.com/NathanielInman/tannoy/releases/download/v0.2.0/tannoy-x86_64-unknown-linux-gnu.tar.gz
-	sha256sums_x86_64 = 843f3f9cf18d6b23c9fb1795aa68e186bb27bf52987a9641aa012cb00f9b2364
-	source_aarch64 = tannoy-0.2.0-aarch64.tar.gz::https://github.com/NathanielInman/tannoy/releases/download/v0.2.0/tannoy-aarch64-unknown-linux-gnu.tar.gz
-	sha256sums_aarch64 = dda188b2b628b158967c27477b1d77bb15e8c1d881728f95323e42ad3efa937f
+	source_x86_64 = tannoy-0.3.0-x86_64.tar.gz::https://github.com/NathanielInman/tannoy/releases/download/v0.3.0/tannoy-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums_x86_64 = 66735cfa144267ccb16a73ae6e6d7ede56dc7544e130b6aa797729c02e699d03
+	source_aarch64 = tannoy-0.3.0-aarch64.tar.gz::https://github.com/NathanielInman/tannoy/releases/download/v0.3.0/tannoy-aarch64-unknown-linux-gnu.tar.gz
+	sha256sums_aarch64 = 63fe08a5fcdbf75f6f2160d26147128601e31b17d382be67a23e394b832585ea
 
 pkgname = tannoy-bin
